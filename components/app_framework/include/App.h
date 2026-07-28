@@ -1,0 +1,117 @@
+/**
+ * @file App.h
+ * @brief 应用程序抽象纯虚基类 (Phase 4 更新：增加 UI 画布集成)
+ * @details 所有独立 App（Clock, AI, Linux Monitor 等）必须继承此类并实现其生命周期钩子函数。
+ *          App 通过持有 ui_canvas_handle_t 进行界面绘制，严禁直接调用 LVGL 原生 API。
+ */
+
+#ifndef APP_H
+#define APP_H
+
+#include <string>
+#include "esp_err.h"
+#include "event_bus.h"
+#include "services/UIService.h"
+
+namespace AppFramework {
+
+/**
+ * @brief App 运行状态枚举
+ */
+enum class AppState {
+    UNINITIALIZED,  /**< 未初始化 */
+    RUNNING,        /**< 前台运行中 */
+    PAUSED,         /**< 后台挂起/暂停 */
+    DESTROYED       /**< 已销毁 */
+};
+
+class App {
+public:
+    virtual ~App() = default;
+
+    /**
+     * @brief 初始化应用资源并申请 UI 画布
+     *
+     * @details
+     * 传入参数：无
+     * 做哪些处理：分配当前 App 所需资源；通过 ui_service_create_app_canvas()
+     *             申请专属绘制区域；向 EventBus 注册感兴趣的事件。
+     * 返回哪些值：
+     *   - ESP_OK: 初始化成功
+     *   - ESP_FAIL: 画布申请或资源分配失败
+     */
+    virtual esp_err_t init() = 0;
+
+    /**
+     * @brief 应用程序主逻辑 Tick 更新（每帧调用）
+     *
+     * @details
+     * 传入参数：无
+     * 做哪些处理：状态机更新、数据刷新、定时器管理。
+     * 返回哪些值：无
+     */
+    virtual void update() = 0;
+
+    /**
+     * @brief 应用 UI 帧绘制（每帧调用，仅允许操作 m_canvas 句柄）
+     *
+     * @details
+     * 传入参数：无
+     * 做哪些处理：调用 UIService 通过 m_canvas 提交 LVGL 绘制指令，更新屏幕内容。
+     *             严禁在此函数中直接 include 或调用任何 lv_* LVGL 原生函数。
+     * 返回哪些值：无
+     */
+    virtual void draw() = 0;
+
+    /**
+     * @brief 系统事件到达处理回调
+     *
+     * @details
+     * 传入参数：
+     *   - event_msg: [in] EventBus 分发的通用事件结构体指针
+     * 做哪些处理：按事件 ID 分类响应（如按键事件、电量变化、RTC Tick 等）。
+     * 返回哪些值：无
+     */
+    virtual void onEvent(const event_message_t *event_msg) = 0;
+
+    /**
+     * @brief 销毁应用并释放所有资源
+     *
+     * @details
+     * 传入参数：无
+     * 做哪些处理：取消事件订阅，调用 ui_service_destroy_app_canvas() 释放画布，
+     *             释放所有动态堆内存。
+     * 返回哪些值：无
+     */
+    virtual void destroy() = 0;
+
+    /**
+     * @brief 获取应用唯一标识名称
+     */
+    virtual const char *getName() const = 0;
+
+    /**
+     * @brief 获取当前应用运行状态
+     */
+    AppState getState() const { return m_state; }
+
+    /**
+     * @brief 获取当前应用的 UI 画布句柄
+     *
+     * @details
+     * 传入参数：无
+     * 做哪些处理：返回 init() 期间由 ui_service_create_app_canvas() 分配的画布句柄。
+     * 返回哪些值：
+     *   - 非 NULL: 有效的画布句柄
+     *   - NULL: App 未初始化或画布分配失败
+     */
+    ui_canvas_handle_t getCanvas() const { return m_canvas; }
+
+protected:
+    AppState          m_state  {AppState::UNINITIALIZED};
+    ui_canvas_handle_t m_canvas {nullptr};  /**< App 专属 UI 绘制画布句柄 */
+};
+
+} // namespace AppFramework
+
+#endif // APP_H

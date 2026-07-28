@@ -1,0 +1,61 @@
+/**
+ * @file board_config.h
+ * @brief Waveshare ESP32-S3-Touch-AMOLED-1.8 板级硬件管脚与总线定义
+ * @details 统一管理板载 I2C、I2S、QSPI 显示屏总线及 GPIO 引脚映射。
+ */
+
+#ifndef BOARD_CONFIG_H
+#define BOARD_CONFIG_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ========================================================================= */
+/*                              I2C 主总线配置                                */
+/* ========================================================================= */
+#define BOARD_I2C_PORT              0           /**< 主 I2C 控制器编号 */
+#define BOARD_I2C_SDA_PIN           3           /**< I2C SDA 引脚 */
+#define BOARD_I2C_SCL_PIN           4           /**< I2C SCL 引脚 */
+#define BOARD_I2C_FREQ_HZ           400000      /**< I2C 传输速率 (400kHz Fast Mode) */
+
+/* I2C 从机设备地址定义 */
+#define AXP2101_I2C_ADDR            0x34        /**< AXP2101 PMIC 器件地址 */
+#define PCF85063_I2C_ADDR           0x51        /**< PCF85063 RTC 器件地址 */
+#define ES8311_I2C_ADDR             0x18        /**< ES8311 音频 Codec 器件地址 */
+
+/* ========================================================================= */
+/*                            AMOLED 屏幕总线配置                             */
+/* ========================================================================= */
+#define BOARD_LCD_WIDTH             368         /**< AMOLED 屏幕宽度 (像素) */
+#define BOARD_LCD_HEIGHT            448         /**< AMOLED 屏幕高度 (像素) */
+#define BOARD_LCD_CS_PIN            9           /**< 屏幕 SPI/QSPI 片选 CS 引脚 */
+#define BOARD_LCD_PCLK_PIN          10          /**< 屏幕 SPI 时钟 SCLK 引脚 */
+#define BOARD_LCD_DATA0_PIN         11          /**< 屏幕 QSPI Data 0 引脚 */
+#define BOARD_LCD_DATA1_PIN         12          /**< 屏幕 QSPI Data 1 引脚 */
+#define BOARD_LCD_DATA2_PIN         13          /**< 屏幕 QSPI Data 2 引脚 */
+#define BOARD_LCD_DATA3_PIN         14          /**< 屏幕 QSPI Data 3 引脚 */
+#define BOARD_LCD_RST_PIN           21          /**< 屏幕硬件复位 RST 引脚 */
+
+/* ========================================================================= */
+/*                          ES8311 音频 Codec / I2S 配置                      */
+/* ========================================================================= */
+#define BOARD_I2S_PORT              0           /**< I2S 控制器编号 */
+#define BOARD_I2S_MCLK_PIN          16          /**< I2S 主时钟 MCLK 引脚 */
+#define BOARD_I2S_BCLK_PIN          9           /**< I2S 位时钟 BCLK 引脚 */
+#define BOARD_I2S_LRCK_PIN          10          /**< I2S 左右声道选择 LRCK 引脚 */
+#define BOARD_I2S_DOUT_PIN          11          /**< I2S 扬声器数据输出 DOUT 引脚 */
+#define BOARD_I2S_DIN_PIN           12          /**< I2S 麦克风数据输入 DIN 引脚 */
+#define BOARD_PA_EN_PIN             46          /**< 外部功放使能 PA_EN 引脚 */
+
+/* ========================================================================= */
+/*                               物理按键与中断                               */
+/* ========================================================================= */
+#define BOARD_BOOT_BTN_PIN          0           /**< BOOT 按键 GPIO 引脚 (低电平有效) */
+#define BOARD_PMIC_IRQ_PIN          21          /**< AXP2101 中断输入 GPIO 引脚 */
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // BOARD_CONFIG_H
