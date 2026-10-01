@@ -1,0 +1,31 @@
+# ESP32-S3 FIDO2 认证器 —— 设备访问权限
+#
+# 为什么需要这个文件：
+#
+#   1. 开发期：设备枚举为 ESP32-S3 原生 USB-Serial-JTAG（VID:PID 303a:1001），
+#      串口 CTAP2 调试通道走它。Arch 默认把 ttyACM* 设为 root:uucp 0660，
+#      而当前用户不在 uucp 组，因此无法打开该设备。
+#
+#   2. 定稿后：USB 口交给 TinyUSB，设备改以 FIDO HID 设备身份出现，
+#      浏览器需要通过 hidraw 节点访问它才能发起 WebAuthn。
+#      没有这一条，Chrome 会直接说"找不到安全密钥"。
+#
+# 安装：
+#   sudo cp tools/99-esp32-fido.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger
+#
+# 装完拔插一次设备（或重新登录）即可生效。
+# 卸载：删除 /etc/udev/rules.d/99-esp32-fido.rules 后重复上面两条 udevadm 命令。
+
+# ---- 1) ESP32-S3 原生 USB-Serial-JTAG（开发期串口调试通道）----
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", \
+    MODE="0660", GROUP="uucp", TAG+="uaccess"
+
+# ---- 2) 本认证器的 FIDO HID 接口（切换到 TinyUSB 之后生效）----
+#
+# VID 0x1209 是 pid.codes（开源硬件社区分配的非营利 VID）。
+# 注意：这里写的 PID 必须与固件里 usb_hal 配置的 PID 保持一致，
+# 否则规则不会匹配，浏览器依然看不到设备。
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1209", \
+    MODE="0660", TAG+="uaccess"

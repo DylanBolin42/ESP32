@@ -16,6 +16,8 @@
 static const char *TAG = "MAIN_ENTRY";
 
 extern "C" esp_err_t apps_register_all(void);
+/* 开发期串口 CTAP2 调试通道，实现在 ctap2_serial_debug.c */
+extern "C" void ctap2_serial_debug_start(void);
 
 /**
  * @brief Phase 5 SecurityService & pico-fido2 解耦集成测试
@@ -106,6 +108,11 @@ extern "C" void app_main(void) {
 
     // 执行 Phase 6 App 调度与画布生命周期轮转测试
     run_phase6_app_rotation_test();
+
+    // 启动串口 CTAP2 调试通道。刻意放在所有启动日志之后：
+    // 一旦 USB 口交给 TinyUSB 做 CTAPHID，串口就没了，密码学必须先在串口上
+    // 用 python-fido2 这类独立客户端库完整驱动验证过，再切到 USB。
+    ctap2_serial_debug_start();
 
     ESP_LOGI(TAG, "========== System Boot Complete. Entering Main Loop ==========");
 
