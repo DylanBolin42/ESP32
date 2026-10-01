@@ -3,7 +3,7 @@
  * @brief 按键 HAL 接口实现，对接 GPIO0 BOOT 按键与 AXP2101 PEK
  */
 
-#include "hal/button_hal.h"
+#include "hal_layer/button_hal.h"
 #include "board_config.h"
 #include "driver/gpio.h"
 #include "esp_log.h"

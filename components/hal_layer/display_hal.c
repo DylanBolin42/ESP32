@@ -3,7 +3,7 @@
  * @brief 显示 HAL 接口实现，对接到底层 amoled_sh8601 芯片驱动
  */
 
-#include "hal/display_hal.h"
+#include "hal_layer/display_hal.h"
 #include "amoled_sh8601.h"
 #include "esp_log.h"
 

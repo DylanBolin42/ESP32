@@ -3,7 +3,7 @@
  * @brief 音频 HAL 接口实现，对接到底层 ES8311 驱动与 I2S 总线
  */
 
-#include "hal/audio_hal.h"
+#include "hal_layer/audio_hal.h"
 #include "es8311.h"
 #include "esp_log.h"
 

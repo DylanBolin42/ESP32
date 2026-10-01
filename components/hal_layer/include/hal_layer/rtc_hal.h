@@ -8,22 +8,11 @@
 
 #include <stdint.h>
 #include "esp_err.h"
+#include "pcf85063.h"  /* rtc_time_t 定义在驱动层，HAL 向下依赖驱动 */
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/**
- * @brief RTC 日期时间结构体
- */
-typedef struct {
-    uint16_t year;   /**< 年份 (如 2026) */
-    uint8_t month;   /**< 月份 (1 - 12) */
-    uint8_t day;     /**< 日 (1 - 31) */
-    uint8_t hour;    /**< 时 (0 - 23) */
-    uint8_t minute;  /**< 分 (0 - 59) */
-    uint8_t second;  /**< 秒 (0 - 59) */
-} rtc_time_t;
 
 /**
  * @brief 初始化 RTC 硬件抽象层

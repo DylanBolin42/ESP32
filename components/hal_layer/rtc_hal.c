@@ -3,7 +3,7 @@
  * @brief RTC HAL 接口实现，对接 PCF85063 芯片驱动
  */
 
-#include "hal/rtc_hal.h"
+#include "hal_layer/rtc_hal.h"
 #include "pcf85063.h"
 #include "esp_log.h"
 

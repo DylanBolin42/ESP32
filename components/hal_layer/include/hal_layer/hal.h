@@ -8,15 +8,15 @@
 #define HAL_H
 
 #include "esp_err.h"
-#include "hal/display_hal.h"
-#include "hal/audio_hal.h"
-#include "hal/button_hal.h"
-#include "hal/rtc_hal.h"
-#include "hal/battery_hal.h"
-#include "hal/imu_hal.h"
-#include "hal/storage_hal.h"
-#include "hal/wifi_hal.h"
-#include "hal/usb_hal.h"
+#include "hal_layer/display_hal.h"
+#include "hal_layer/audio_hal.h"
+#include "hal_layer/button_hal.h"
+#include "hal_layer/rtc_hal.h"
+#include "hal_layer/battery_hal.h"
+#include "hal_layer/imu_hal.h"
+#include "hal_layer/storage_hal.h"
+#include "hal_layer/wifi_hal.h"
+#include "hal_layer/usb_hal.h"
 
 #ifdef __cplusplus
 extern "C" {

@@ -7,7 +7,7 @@
 #define RTC_SERVICE_H
 
 #include "esp_err.h"
-#include "hal/rtc_hal.h"
+#include "hal_layer/rtc_hal.h"
 
 #ifdef __cplusplus
 extern "C" {

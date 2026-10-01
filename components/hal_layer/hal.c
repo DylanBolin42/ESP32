@@ -3,7 +3,7 @@
  * @brief HAL 统一初始化接口实现
  */
 
-#include "hal/hal.h"
+#include "hal_layer/hal.h"
 #include "esp_log.h"
 
 static const char *TAG = "HAL_COMMON";

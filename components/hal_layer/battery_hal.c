@@ -3,7 +3,7 @@
  * @brief PMIC / 电池 HAL 接口实现，对接 AXP2101 芯片驱动
  */
 
-#include "hal/battery_hal.h"
+#include "hal_layer/battery_hal.h"
 #include "axp2101.h"
 #include "esp_log.h"
 

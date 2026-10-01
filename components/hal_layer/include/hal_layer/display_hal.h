@@ -9,20 +9,11 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "esp_err.h"
+#include "amoled_sh8601.h"  /* display_area_t 定义在驱动层，HAL 向下依赖驱动 */
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/**
- * @brief 显示刷新区域结构体
- */
-typedef struct {
-    uint16_t x1;    /**< 起始 X 坐标 */
-    uint16_t y1;    /**< 起始 Y 坐标 */
-    uint16_t x2;    /**< 结束 X 坐标 */
-    uint16_t y2;    /**< 结束 Y 坐标 */
-} display_area_t;
 
 /**
  * @brief 初始化显示控制器硬件抽象层

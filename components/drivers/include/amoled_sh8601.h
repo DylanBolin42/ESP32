@@ -7,12 +7,25 @@
 #define AMOLED_SH8601_H
 
 #include <stdint.h>
-#include "hal/display_hal.h"
 #include "esp_err.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/**
+ * @brief 显示刷新区域结构体
+ *
+ * @details
+ * 本类型定义在驱动层而非 HAL 层。分层约束为 HAL → Driver（HAL 在上、驱动在下），
+ * 驱动不得反向包含 hal_layer 的头文件。HAL 侧通过 display_hal.h 间接获得本类型。
+ */
+typedef struct {
+    uint16_t x1;    /**< 起始 X 坐标 */
+    uint16_t y1;    /**< 起始 Y 坐标 */
+    uint16_t x2;    /**< 结束 X 坐标 */
+    uint16_t y2;    /**< 结束 Y 坐标 */
+} display_area_t;
 
 /**
  * @brief 初始化 AMOLED QSPI 显示屏

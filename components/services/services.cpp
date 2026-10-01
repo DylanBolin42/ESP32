@@ -11,7 +11,7 @@
 #include "services/BatteryService.h"
 #include "services/RTCService.h"
 #include "event_bus.h"
-#include "hal/hal.h"
+#include "hal_layer/hal.h"
 #include "lvgl_adapter.h"
 #include "pico_fido_adapter.h"
 #include "esp_log.h"

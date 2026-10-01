@@ -9,7 +9,7 @@
 
 #include "board.h"
 #include "event_bus.h"
-#include "hal/hal.h"
+#include "hal_layer/hal.h"
 #include "services/services.h"
 #include "AppManager.h"
 
