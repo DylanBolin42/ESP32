@@ -1,6 +1,6 @@
 /**
  * @file main.cpp
- * @brief 系统固件主入口 (Phase 4 更新：UI 画布与 App 生命周期全贯通)
+ * @brief 系统固件主入口 (Phase 6 更新：多 App 生命周期轮转与事件流集成)
  */
 
 #include "esp_log.h"
@@ -12,46 +12,75 @@
 #include "hal/hal.h"
 #include "services/services.h"
 #include "AppManager.h"
-#include "ClockApp.h"
 
 static const char *TAG = "MAIN_ENTRY";
 
 extern "C" esp_err_t apps_register_all(void);
 
 /**
- * @brief 注册所有业务 App 至 AppManager
- *
- * @details
- * 传入参数：无
- * 做哪些处理：实例化并注册 ClockApp、AIClientApp、LinuxMonitorApp。
- * 返回哪些值：
- *   - ESP_OK: 注册成功
+ * @brief Phase 5 SecurityService & pico-fido2 解耦集成测试
  */
-extern "C" esp_err_t apps_register_all(void) {
+static void run_phase5_fido2_test(void) {
+    ESP_LOGI(TAG, "---------------- Phase 5 FIDO2 Integration Test ----------------");
+
+    uint8_t user_id[8] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+    uint8_t challenge[32] = {0xAA};
+    fido2_credential_t cred;
+
+    ESP_LOGI(TAG, "[TEST] Step 1: Initiating security_fido2_make_credential for 'github.com'...");
+    event_bus_publish(EVENT_KEY_PRESSED, 0x0010, NULL, 0);
+
+    esp_err_t err = security_fido2_make_credential("github.com", user_id, sizeof(user_id), challenge, &cred);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "[TEST] Step 1 PASSED! Credential ID Length: %zu, Sign Counter: %ld",
+                 cred.credential_id_len, (long)cred.sign_counter);
+    }
+
+    fido2_assertion_t assertion;
+    uint8_t client_data_hash[32] = {0xBB};
+    ESP_LOGI(TAG, "[TEST] Step 2: Initiating security_fido2_get_assertion for 'github.com'...");
+    event_bus_publish(EVENT_KEY_PRESSED, 0x0010, NULL, 0);
+
+    err = security_fido2_get_assertion("github.com", cred.credential_id, cred.credential_id_len,
+                                        client_data_hash, &assertion);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "[TEST] Step 2 PASSED! Signature Length: %zu, New Sign Counter: %ld",
+                 assertion.signature_len, (long)assertion.sign_counter);
+    }
+
+    ESP_LOGI(TAG, "------------------------------------------------------------------");
+}
+
+/**
+ * @brief Phase 6 动态多 App 轮转与画布切换测试
+ */
+static void run_phase6_app_rotation_test(void) {
+    ESP_LOGI(TAG, "================ Phase 6 App Lifecycle Test ================");
     auto &mgr = AppFramework::AppManager::getInstance();
 
-    // 注册时钟 App
-    mgr.registerApp(std::make_shared<Apps::ClockApp>());
+    // 1. 切换到 ClockApp
+    ESP_LOGI(TAG, "[Phase 6] Switching to ClockApp...");
+    mgr.switchToApp("ClockApp");
+    mgr.update(); // 触发 update & draw
 
-    // 其他 App 后续 Phase 逐步接入
-    ESP_LOGI("APPS", "All apps registered to AppManager");
-    return ESP_OK;
+    // 2. 切换到 AIClientApp
+    ESP_LOGI(TAG, "[Phase 6] Switching to AIClientApp...");
+    mgr.switchToApp("AIClientApp");
+    mgr.update();
+
+    // 3. 切换到 LinuxMonitorApp
+    ESP_LOGI(TAG, "[Phase 6] Switching to LinuxMonitorApp...");
+    mgr.switchToApp("LinuxMonitorApp");
+    mgr.update();
+
+    // 4. 切回默认 ClockApp 准备进入主循环
+    ESP_LOGI(TAG, "[Phase 6] Switching back to ClockApp for main loop...");
+    mgr.switchToApp("ClockApp");
+    ESP_LOGI(TAG, "============================================================");
 }
 
 /**
  * @brief 系统主入口
- *
- * @details
- * 传入参数：无
- * 做哪些处理：
- *   1. BSP 初始化（电源轨、I2C 总线）
- *   2. EventBus 初始化（线程安全 Pub/Sub）
- *   3. HAL 驱动层初始化（Display, Audio, Button, RTC, Battery）
- *   4. 全系统 Service 初始化（Security, UIService/LVGL, Notification, Battery, RTC）
- *   5. 注册 App 并切换至首个 App（ClockApp）
- *   6. 发布系统启动完成事件与欢迎通知
- *   7. 进入主循环：驱动 UIService Tick 与 AppManager 调度
- * 返回哪些值：无
  */
 extern "C" void app_main(void) {
     ESP_LOGI(TAG, "========== ESP32-S3 Desktop Terminal Booting ==========");
@@ -61,25 +90,29 @@ extern "C" void app_main(void) {
     if (hal_init_all()      != ESP_OK) { ESP_LOGE(TAG, "HAL init failed!");       return; }
     if (services_init_all() != ESP_OK) { ESP_LOGE(TAG, "Services init failed!");  return; }
 
+    // 注册板载三款应用 (ClockApp, AIClientApp, LinuxMonitorApp)
     apps_register_all();
-
-    // 切换到时钟 App（Phase 4 首个带 UI 画布的 App）
-    AppFramework::AppManager::getInstance().switchToApp("ClockApp");
 
     // 发布系统启动完成事件
     event_bus_publish(EVENT_SYS_BOOT_COMPLETE, 0x0001, NULL, 0);
 
-    // 发布欢迎通知（将经由 EventBus → UIService → LVGL Toast 渲染）
+    // 发布系统欢迎通知
     notification_service_post("System Ready",
-                               "ESP32-S3 Desktop Terminal Phase 4 UI Framework Active",
+                               "ESP32-S3 Terminal Phase 6 Framework Ready (Clock/AI/Monitor)",
                                NOTIF_PRIO_HIGH);
+
+    // 执行 Phase 5 安全验证
+    run_phase5_fido2_test();
+
+    // 执行 Phase 6 App 调度与画布生命周期轮转测试
+    run_phase6_app_rotation_test();
 
     ESP_LOGI(TAG, "========== System Boot Complete. Entering Main Loop ==========");
 
-    // 主循环：UIService Tick + AppManager 调度
+    // 主循环：驱动 UIService 图形渲染与 App 调度
     while (1) {
         ui_service_update();                                    // 驱动 LVGL 渲染
-        AppFramework::AppManager::getInstance().update();       // App 状态更新与绘制
+        AppFramework::AppManager::getInstance().update();       // 前台 App 状态更新与绘制
         vTaskDelay(pdMS_TO_TICKS(10));                          // ~100 Hz 调度帧率
     }
 }
