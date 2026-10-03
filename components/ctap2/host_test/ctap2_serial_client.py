@@ -408,26 +408,29 @@ def ecdsa_p256_verify(pub_xy, digest: bytes, sig: bytes) -> bool:
     return X[0] % _P256_N == r
 
 
-def raw_sig_to_der(raw: bytes) -> bytes:
-    """把裸 r||s 签名转成 DER SEQUENCE。
+def der_sig_to_raw(der: bytes) -> bytes:
+    """把 DER 的 ECDSA-Sig-Value 解成裸 r||s（各 32 字节）。
 
-    这一步是**迁就 python-fido2 2.2.1**，不是修正设备的输出。CTAP2 与 WebAuthn
-    规定的线上格式就是裸 r||s，设备发的也是裸 r||s；但 fido2 2.2.1 的
-    CoseKey.verify() 把签名原样转交给 cryptography 的 verify()，而后者只认 DER
-    （已实测：同一份签名的两种编码，只有 DER 能过）。所以想借它的验签实现交叉
-    验证，就得自己转一次。
-
-    换句话说，真正"按线上字节"验签的是上面那份纯 Python 实现；fido2 这一路
-    验的是转换后的等价签名，用来确认 ECDSA 本身没算错。
+    存在的理由：本文件那份纯 Python 验签按 ECDSA 定义直接吃 r 与 s，所以需要
+    先把线上的 DER 解开来。**这是解析线上格式，不是迁就某个库**——变长整数的
+    DER 解码本来就必须做。
     """
-    def _enc(v: int) -> bytes:
-        b = v.to_bytes(32, "big").lstrip(b"\x00") or b"\x00"
-        if b[0] & 0x80:
-            b = b"\x00" + b                     # DER 整数是有符号的，最高位为 1 要补零
-        return b"\x02" + bytes([len(b)]) + b
+    if len(der) < 8 or der[0] != 0x30:
+        raise ValueError(f"不是 DER SEQUENCE: {der[:8].hex()}")
+    # 只处理单字节长度：P-256 的签名最长 72 字节，不会用到长形式
+    if der[1] & 0x80:
+        raise ValueError("DER 长度用了长形式，超出预期")
+    if 2 + der[1] != len(der):
+        raise ValueError(f"DER 声明的长度 {der[1]} 与实际 {len(der) - 2} 不符")
 
-    body = _enc(int.from_bytes(raw[:32], "big")) + _enc(int.from_bytes(raw[32:], "big"))
-    return b"\x30" + bytes([len(body)]) + body
+    i, out = 2, b""
+    for _ in range(2):
+        if der[i] != 0x02:
+            raise ValueError(f"第 {i} 字节不是 INTEGER 标签: 0x{der[i]:02x}")
+        ln = der[i + 1]
+        out += int.from_bytes(der[i + 2:i + 2 + ln], "big").to_bytes(32, "big")
+        i += 2 + ln
+    return out
 
 
 TEST_ASSERTION_CDH = hashlib.sha256(b"ctap2-serial-client-assertion").digest()
@@ -535,14 +538,29 @@ def run_get_assertion(dev, ctap2, cred_id: bytes, pub_xy) -> list:
     if counter != 0:
         problems.append(f"断言 signCount 应为 0（无状态设计），实际 {counter}")
 
-    if len(resp.signature) != 64:
-        problems.append(f"签名应为 64 字节裸 r||s，实际 {len(resp.signature)}")
+    # 签名必须是 DER 编码的 ECDSA-Sig-Value（SEQUENCE { INTEGER r, INTEGER s }），
+    # 不是裸 r||s。
+    #
+    # 这条断言是补上的：早先实现发的是裸格式，而测试里加了一次 raw->DER 转换并
+    # 把它注释成"迁就 python-fido2 图书馆的限制"——判断反了。库没错，是我们发错了，
+    # 于是注册能通过、登录必然失败：两个彼此独立的站点（webauthn.io 与 Yubico 的
+    # demo）都报 "Could not verify authentication signature"，因为它们背后的
+    # 服务器库都把签名直接交给 cryptography 的 verify()，而后者只收 DER。
+    # 教训：测试里为"让断言通过"而做的格式转换，必须写清楚是谁迁就谁——写错了就
+    # 等于亲手把缺陷盖住。
+    if not resp.signature or resp.signature[0] != 0x30:
+        problems.append(
+            f"签名应为 DER SEQUENCE（首字节 0x30），实际开头 {resp.signature[:8].hex()}")
 
     # 验签。两份独立实现都要通过：
-    #   1) 本文件的纯 Python ECDSA；
-    #   2) python-fido2 的 CoseKey.verify()。
+    #   1) 本文件的纯 Python ECDSA（先把 DER 解成 r||s）；
+    #   2) python-fido2 的 CoseKey.verify()（直接吃 DER，不做任何转换）。
     digest = hashlib.sha256(ad + TEST_ASSERTION_CDH).digest()
-    mine = ecdsa_p256_verify(pub_xy, digest, resp.signature)
+    mine = False
+    try:
+        mine = ecdsa_p256_verify(pub_xy, digest, der_sig_to_raw(resp.signature))
+    except ValueError as e:
+        problems.append(f"签名不是合法的 DER: {e}")
     if not mine:
         problems.append("签名未通过本文件的独立 ECDSA 验签")
 
@@ -553,13 +571,13 @@ def run_get_assertion(dev, ctap2, cred_id: bytes, pub_xy) -> list:
         pk = CoseKey.parse({1: 2, 3: -7, -1: 1,
                             -2: pub_xy[0].to_bytes(32, "big"),
                             -3: pub_xy[1].to_bytes(32, "big")})
-        pk.verify(ad + TEST_ASSERTION_CDH, raw_sig_to_der(resp.signature))
+        pk.verify(ad + TEST_ASSERTION_CDH, resp.signature)
     except Exception as e:                                   # noqa: BLE001
         theirs = False
         problems.append(f"签名未通过 python-fido2 验签: {e}")
 
     print(f"        authData {len(ad)} 字节  flags=0x{flags:02x}  signCount={counter}")
-    print(f"        签名 {len(resp.signature)} 字节  {resp.signature.hex()[:24]}...")
+    print(f"        签名 {len(resp.signature)} 字节(DER)  {resp.signature.hex()[:24]}...")
     print(f"        独立 ECDSA 验签: {'通过' if mine else '不通过'}")
     print(f"        python-fido2 验签: {'通过' if theirs else '不通过'}")
     return problems

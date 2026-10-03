@@ -1075,7 +1075,8 @@ static uint8_t ctap2_cmd_get_assertion(const uint8_t *body, size_t body_len,
     uint8_t     auth_data[GA_AUTH_DATA_MAX];
     uint8_t     to_sign[GA_SIGN_INPUT_MAX];
     uint8_t     digest[CTAP2_SHA256_LEN];
-    uint8_t     sig[CTAP2_P256_SIG_LEN];
+    uint8_t     sig[CTAP2_P256_SIG_LEN];   /* DER 长度可变，故另外记长度 */
+    size_t      sig_len = 0;
 
     const uint8_t *cid     = NULL;
     size_t         cid_len = 0;
@@ -1184,7 +1185,7 @@ static uint8_t ctap2_cmd_get_assertion(const uint8_t *body, size_t body_len,
         return CTAP2_ERR_PROCESSING;
     }
 
-    bool signed_ok = ctap2_p256_sign(priv, digest, sig);
+    bool signed_ok = ctap2_p256_sign(priv, digest, sig, &sig_len);
 
     /* 私钥的明文到此为止，后续路径不再需要 */
     memset(priv, 0, sizeof(priv));
@@ -1208,7 +1209,7 @@ static uint8_t ctap2_cmd_get_assertion(const uint8_t *body, size_t body_len,
     cbor_enc_map_end(&e);
 
     cbor_enc_uint(&e, 0x02); cbor_enc_bstr(&e, auth_data, ad_len);
-    cbor_enc_uint(&e, 0x03); cbor_enc_bstr(&e, sig, sizeof(sig));
+    cbor_enc_uint(&e, 0x03); cbor_enc_bstr(&e, sig, sig_len);
 
     cbor_enc_map_end(&e);
 
@@ -1218,8 +1219,8 @@ static uint8_t ctap2_cmd_get_assertion(const uint8_t *body, size_t body_len,
     }
 
     *out_len = cbor_enc_len(&e);
-    ESP_LOGI(TAG, "已生成断言：rp='%.*s' 凭据 %zu 字节 签名 %d 字节",
-             (int)p.rp_id_len, (const char *)p.rp_id, cid_len, (int)sizeof(sig));
+    ESP_LOGI(TAG, "已生成断言：rp='%.*s' 凭据 %zu 字节 签名 %zu 字节(DER)",
+             (int)p.rp_id_len, (const char *)p.rp_id, cid_len, sig_len);
     return CTAP2_OK;
 }
 

@@ -9,6 +9,8 @@
 
 #include "esp_log.h"
 
+#include "mbedtls/asn1.h"
+#include "mbedtls/asn1write.h"
 #include "mbedtls/cipher.h"
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/ecdsa.h"
@@ -214,8 +216,8 @@ out:
 
 bool ctap2_p256_sign(const uint8_t priv[CTAP2_P256_SCALAR_LEN],
                      const uint8_t hash[CTAP2_SHA256_LEN],
-                     uint8_t sig[CTAP2_P256_SIG_LEN]) {
-    if (!s_ready || !priv || !hash || !sig) {
+                     uint8_t *sig, size_t *sig_len) {
+    if (!s_ready || !priv || !hash || !sig || !sig_len) {
         return false;
     }
 
@@ -238,14 +240,32 @@ bool ctap2_p256_sign(const uint8_t priv[CTAP2_P256_SCALAR_LEN],
         goto out;
     }
 
-    /* WebAuthn 要求裸 r||s，各 32 字节定长大端。mbedtls 会给定长写出，
-       不足 32 字节时左侧补零，正是规范要求的表示。 */
-    if (mbedtls_mpi_write_binary(&r, sig, CTAP2_P256_SCALAR_LEN) != 0 ||
-        mbedtls_mpi_write_binary(&s, sig + CTAP2_P256_SCALAR_LEN,
-                                 CTAP2_P256_SCALAR_LEN) != 0) {
-        ESP_LOGE(TAG, "导出签名标量失败");
-        goto out;
-    }
+    /* 编码成 DER 的 ECDSA-Sig-Value：SEQUENCE { INTEGER r, INTEGER s }。
+       mbedtls 的 asn1 写出函数是**从缓冲区尾部向前写**的，所以顺序反过来：
+       先写 s，再写 r，最后补上 SEQUENCE 的长度与标签。 */
+    unsigned char  der[CTAP2_P256_SIG_LEN];
+    unsigned char *p   = der + sizeof(der);
+    size_t         len = 0;
+
+    int n = mbedtls_asn1_write_mpi(&p, der, &s);
+    if (n < 0) { ESP_LOGE(TAG, "DER 写出 s 失败: -0x%04X", (unsigned)-n); goto out; }
+    len += (size_t)n;
+
+    n = mbedtls_asn1_write_mpi(&p, der, &r);
+    if (n < 0) { ESP_LOGE(TAG, "DER 写出 r 失败: -0x%04X", (unsigned)-n); goto out; }
+    len += (size_t)n;
+
+    n = mbedtls_asn1_write_len(&p, der, len);
+    if (n < 0) { ESP_LOGE(TAG, "DER 写出长度失败: -0x%04X", (unsigned)-n); goto out; }
+    len += (size_t)n;
+
+    n = mbedtls_asn1_write_tag(&p, der,
+                              MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE);
+    if (n < 0) { ESP_LOGE(TAG, "DER 写出 SEQUENCE 标签失败: -0x%04X", (unsigned)-n); goto out; }
+    len += (size_t)n;
+
+    memcpy(sig, p, len);
+    *sig_len = len;
 
     ok = true;
 

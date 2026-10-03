@@ -36,8 +36,19 @@ extern "C" {
 /** P-256 标量（私钥 / 坐标分量）长度 */
 #define CTAP2_P256_SCALAR_LEN 32
 
-/** ECDSA P-256 裸签名长度：r || s，各 32 字节 */
-#define CTAP2_P256_SIG_LEN 64
+/** ECDSA P-256 签名的最大长度。
+ *
+ * WebAuthn/CTAP2 的 ES256 断言签名是 **DER 编码的 ECDSA-Sig-Value**
+ * （SEQUENCE { INTEGER r, INTEGER s }），不是 r||s 裸拼接。长度可变：
+ * 两个整数各需 32 字节加类型与长度字节，最坏情况 72 字节，留些余量取 80。
+ *
+ * 这里曾经写错过：早期实现发的是裸 r||s，理由是"CTAP2 规定裸格式"。
+ * 实测两个彼此独立的服务器库（Duo 的 webauthn、Yubico 的 python-fido2）都把
+ * 签名直接交给 cryptography 的 verify()，而后者只收 DER——于是注册成功、
+ * 登录时服务器一律报 "Could not verify authentication signature"。
+ * 我们的自测当时之所以没抓住，是因为测试里加了一次 raw->DER 转换，还把它
+ * 注释成"迁就库的限制"——判断反了。 */
+#define CTAP2_P256_SIG_LEN 80
 
 /** AES-256-GCM 的 IV 长度（CTAP2 凭据包装固定使用 96 位） */
 #define CTAP2_GCM_IV_LEN 12
@@ -134,19 +145,21 @@ bool ctap2_p256_pubkey(const uint8_t priv[CTAP2_P256_SCALAR_LEN],
  * 传入参数：
  *   - priv: [in] 32 字节私钥标量
  *   - hash: [in] 32 字节待签摘要（调用方已完成哈希，本函数不再哈希）
- *   - sig: [out] 64 字节裸签名 r || s
+ *   - sig: [out] 输出缓冲，容量至少 CTAP2_P256_SIG_LEN
+ *   - sig_len: [out] 实际写入的字节数（DER 长度可变，70~72）
  * 做哪些处理：
  *   1. 调用 mbedtls_ecdsa_sign 得到 MPI 形式的 r 与 s
- *   2. 各按 32 字节大端定长写出，拼成裸格式
- *   WebAuthn 的 signature 字段就是裸 r||s，用 DER 会导致验签失败，
- *   这是自研栈最容易踩的坑之一，故在此固定。
+ *   2. 用 mbedtls 的 ASN.1 写出工具编码成 DER 的 ECDSA-Sig-Value
+ *      （SEQUENCE { INTEGER r, INTEGER s }），这些工具是**从缓冲区尾部向前写**
+ *      的，所以下面是从 s 开始、再写 r、最后套长度与 SEQUENCE 标签。
+ *   为什么是 DER 而不是裸 r||s：见 CTAP2_P256_SIG_LEN 处的说明。
  * 返回哪些值：
  *   - true: 成功
- *   - false: 尚未初始化或签名失败
+ *   - false: 尚未初始化、签名失败或缓冲不足
  */
 bool ctap2_p256_sign(const uint8_t priv[CTAP2_P256_SCALAR_LEN],
                      const uint8_t hash[CTAP2_SHA256_LEN],
-                     uint8_t sig[CTAP2_P256_SIG_LEN]);
+                     uint8_t *sig, size_t *sig_len);
 
 /**
  * @brief AES-256-GCM 加密
