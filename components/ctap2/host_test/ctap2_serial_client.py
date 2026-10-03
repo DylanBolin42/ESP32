@@ -132,16 +132,55 @@ def main():
 
     info = ctap2.info
     print("=== authenticatorGetInfo 成功 ===")
-    print(f"  versions    : {getattr(info, 'versions', None)}")
-    print(f"  aaguid      : {getattr(info, 'aaguid', b'').hex()}")
-    print(f"  options     : {getattr(info, 'options', None)}")
-    print(f"  max_msg_size: {getattr(info, 'max_msg_size', None)}")
-    ext = {k: v for k, v in info._fields.items()
-           if k not in (1, 3, 4, 5)}
-    print(f"  其余字段    : {ext}")
+    print(f"  versions    : {info.versions}")
+    print(f"  aaguid      : {info.aaguid.hex()}")
+    print(f"  options     : {info.options}")
+    print(f"  max_msg_size: {info.max_msg_size}")
+    print(f"  transports  : {info.transports}")
+    print(f"  algorithms  : {info.algorithms}")
+
+    # 只确认"没抛异常"是不够的：那只能说明设备回了一段能被解析的字节。
+    # 这里逐项断言它**声明**的内容，与固件 ctap2_cmd_get_info() 里写死的取值对齐，
+    # 否则编码正确但取值偏移（例如算法表写错、位序标反）是查不出来的。
+    def cose_field(entry, key: int):
+        """取 COSE 条目里某个整数键的值。
+
+        线上字节里键是整数（已用 cbor2 独立核对过），但 fido2 的 Info 解析会把
+        这类 dict 的键统一转成字符串，所以两种形态都要认。
+        """
+        for k, v in entry.items():
+            if k == key or k == str(key):
+                return v
+        return None
+
+    EXPECTED_AAGUID = bytes.fromhex("455350332d5333506173736b65792100")  # "ESP3-S3Passkey!\0"
+    problems = []
+    if "FIDO_2_0" not in info.versions:
+        problems.append(f"versions 缺少 FIDO_2_0: {info.versions}")
+    if info.aaguid != EXPECTED_AAGUID:
+        problems.append(f"aaguid 不符: {info.aaguid.hex()} != {EXPECTED_AAGUID.hex()}")
+    if info.options.get("up") is not True:
+        problems.append(f"options.up 应为 True: {info.options}")
+    if info.options.get("rk") is not False:
+        problems.append(f"options.rk 应为 False（本轮非常驻凭据）: {info.options}")
+    es256 = [a for a in info.algorithms if cose_field(a, 3) == -7]
+    if not es256:
+        problems.append(f"algorithms 中未见 ES256(COSE alg -7): {info.algorithms}")
+    elif cose_field(es256[0], 1) != 2:
+        problems.append(f"ES256 条目的 kty 应为 2(EC2): {es256[0]}")
+    if "usb" not in info.transports:
+        problems.append(f"transports 缺少 usb: {info.transports}")
+
+    if problems:
+        print("\n以下断言不通过：")
+        for p in problems:
+            print("  - " + p)
+        raise SystemExit(1)
 
     dev.close()
-    print("\n通过：python-fido2 已接受本设备为 FIDO2 认证器（严格规范序校验开启）")
+    print("\n通过：python-fido2 接受本设备为 FIDO2 认证器。")
+    print("      - strict_cbor 生效：响应被独立实现按规范序重编码后逐字节比对一致；")
+    print("      - 上列声明字段逐项断言通过。")
 
 
 if __name__ == "__main__":

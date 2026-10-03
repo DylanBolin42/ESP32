@@ -19,13 +19,22 @@
 # 卸载：删除 /etc/udev/rules.d/99-esp32-fido.rules 后重复上面两条 udevadm 命令。
 
 # ---- 1) ESP32-S3 原生 USB-Serial-JTAG（开发期串口调试通道）----
+#
+# 这里刻意用 GROUP="bolin" 而不是发行版默认的 uucp，也不用 TAG+="uaccess"。
+# 实测结论：uaccess 标签确实会被打上（udevadm test 可见 TAGS=:uaccess:），
+# 但本机 systemd-logind 不会把它落实成设备节点的 ACL，节点始终停留在
+# root:uucp 0660，普通用户仍然 EACCES。显式指定一个当前用户所在的组，
+# 不经过 logind，是确定性的做法。
 SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", \
-    MODE="0660", GROUP="uucp", TAG+="uaccess"
+    MODE="0660", GROUP="bolin"
 
 # ---- 2) 本认证器的 FIDO HID 接口（切换到 TinyUSB 之后生效）----
 #
 # VID 0x1209 是 pid.codes（开源硬件社区分配的非营利 VID）。
 # 注意：这里写的 PID 必须与固件里 usb_hal 配置的 PID 保持一致，
 # 否则规则不会匹配，浏览器依然看不到设备。
+#
+# hidraw 这一条同时保留 uaccess：浏览器访问安全密钥的场景下 uaccess 是惯例做法，
+# 多一条 GROUP 只是兜底，两条都命中不会有副作用。
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1209", \
-    MODE="0660", TAG+="uaccess"
+    MODE="0660", GROUP="bolin", TAG+="uaccess"
