@@ -158,6 +158,7 @@ static void ctaphid_send(uint32_t cid, uint8_t cmd, const uint8_t *payload, size
  * @brief 发一条 CTAPHID_ERROR
  */
 static void ctaphid_send_error(uint32_t cid, uint8_t err) {
+    ESP_LOGW(TAG, "回复 CTAPHID_ERROR，错误码 0x%02X", err);
     ctaphid_send(cid, CTAPHID_CMD_ERROR, &err, 1);
 }
 
@@ -249,6 +250,10 @@ static void ctaphid_handle_init(uint32_t cid, const uint8_t *p, size_t len) {
  * 返回哪些值：无
  */
 static void ctaphid_dispatch(uint32_t cid, uint8_t cmd, const uint8_t *p, size_t len) {
+    /* 把每一条收到的命令都记下来。排查"主机说收到的状态码我们根本没发过"这类
+       问题时，没有这份流水就只能靠猜——而主机侧只看得见它自己那一半。 */
+    ESP_LOGI(TAG, "收到 CTAPHID 命令 0x%02X，净荷 %zu 字节", cmd, len);
+
     switch (cmd) {
         case CTAPHID_CMD_INIT:
             ctaphid_handle_init(cid, p, len);
@@ -515,6 +520,8 @@ static void ctaphid_task(void *arg) {
             ctaphid_send_error(cid, CTAPHID_ERR_INVALID_LEN);
             continue;
         }
+
+        ESP_LOGI(TAG, "收到 CBOR 命令 0x%02X，净荷 %zu 字节", p[0], len);
 
         /* CBOR：投给工作线程，然后一边保活一边等 */
         s_pending.len = len;

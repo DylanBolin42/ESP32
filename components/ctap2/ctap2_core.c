@@ -199,6 +199,7 @@ typedef struct {
 
     bool           rk_requested;    /**< options.rk == true */
     bool           uv_requested;    /**< options.uv == true */
+    bool           up_false;        /**< options.up 被显式置为 false */
     bool           pin_present;     /**< 出现了 pinAuth（本实现不支持 PIN） */
 
     size_t         exclude_off;     /**< excludeList 在请求体中的偏移 */
@@ -330,6 +331,8 @@ static uint8_t mc_parse_options(cbor_dec_t *d, mc_params_t *p) {
             p->rk_requested = v;
         } else if (tstr_eq(k, klen, "uv")) {
             p->uv_requested = v;
+        } else if (tstr_eq(k, klen, "up")) {
+            p->up_false = !v;
         }
     }
     return CTAP2_OK;
@@ -585,7 +588,9 @@ static uint8_t mc_build_auth_data(const uint8_t rp_hash[CTAP2_SHA256_LEN],
  *   - CTAP2_ERR_MISSING_PARAMETER: 缺少必需字段
  *   - CTAP1_ERR_INVALID_PARAMETER: 字段取值超出允许范围
  *   - CTAP2_ERR_UNSUPPORTED_ALGORITHM: 平台未列出 ES256
- *   - CTAP2_ERR_UNSUPPORTED_OPTION / CTAP2_ERR_INVALID_OPTION: 选项不受支持
+ *   - CTAP2_ERR_UNSUPPORTED_OPTION: 请求常驻凭据(rk)或带 pinAuth
+ *   - CTAP2_ERR_INVALID_OPTION: 请求 uv=true
+ *   - CTAP2_ERR_UP_REQUIRED: 请求 up=false，请平台改用 up=true 重试
  *   - CTAP2_ERR_CREDENTIAL_EXCLUDED: 该 rp 的凭据已存在
  *   - CTAP2_ERR_OPERATION_DENIED: 用户拒绝，或未注入到场回调
  *   - CTAP2_ERR_USER_ACTION_TIMEOUT: 等待用户到场超时
@@ -645,6 +650,17 @@ static uint8_t ctap2_cmd_make_credential(const uint8_t *body, size_t body_len,
         /* 本设备不做用户验证，不能假装做了 */
         ESP_LOGW(TAG, "平台请求用户验证(uv)，本实现不支持");
         return CTAP2_ERR_INVALID_OPTION;
+    }
+    if (p.up_false) {
+        /* 平台请求不要测试用户到场。本实现从不放弃用户到场，但这里**不能**回
+           INVALID_OPTION：CTAP 2.1 为这种情况专门定义了 CTAP2_ERR_UP_REQUIRED，
+           含义是"我确实需要用户到场，请改用 up=true 重试"。
+           差别是实打实的——Chrome 的条件式 UI 与能力探测都会发 up=false 的请求，
+           回 INVALID_OPTION 会被它当成"这个选项不认识"而走进错误分支（实测表现
+           为注册/登录随机失败、或按键提示不出现），回 UP_REQUIRED 它才会干净地
+           退回到需要按键的正常流程。 */
+        ESP_LOGI(TAG, "平台请求不做用户到场(up=false)，回复 UP_REQUIRED 请其改用 up=true");
+        return CTAP2_ERR_UP_REQUIRED;
     }
     if (p.pin_present) {
         ESP_LOGW(TAG, "请求带 pinAuth，但本实现未声明 clientPin");
@@ -1029,11 +1045,12 @@ static uint8_t ga_build_auth_data(const uint8_t rp_hash[CTAP2_SHA256_LEN],
  *   7. 输出 credential / authData / signature 三项
  *
  * 两处刻意的取舍：
- *   - options.up 显式置为 false 时返回 CTAP2_ERR_INVALID_OPTION 而不是照办。
+ *   - options.up 显式置为 false 时返回 CTAP2_ERR_UP_REQUIRED 而不是照办。
  *     规范允许认证器不做用户到场测试，但"不按一下就能拿到签名"意味着平台上
  *     任何一个网页都能静默调用本设备。本实现从不放弃用户到场，因此选择拒绝，
  *     让平台改用 up=true 重试，而不是悄悄降级。与本文件其它地方的原则一致：
  *     宁可返回错误，也不退化成更弱的安全语义。
+ *     选用 UP_REQUIRED 而非 INVALID_OPTION 有实际后果，见该分支处的说明。
  *   - 响应里不带 user 与 numberOfCredentials。前者是因为无状态设计根本不存
  *     用户信息（非可发现凭据场景下平台本来就自己知道用户是谁），后者只对
  *     可发现凭据有意义。两者都是可选字段。
@@ -1042,7 +1059,8 @@ static uint8_t ga_build_auth_data(const uint8_t rp_hash[CTAP2_SHA256_LEN],
  *   - CTAP2_ERR_MISSING_PARAMETER: 缺少 rpId / clientDataHash，或有 pinProtocol 无 pinAuth
  *   - CTAP1_ERR_INVALID_PARAMETER: 字段取值超出允许范围
  *   - CTAP2_ERR_UNSUPPORTED_OPTION: 请求带 pinAuth，但本实现未声明 clientPin
- *   - CTAP2_ERR_INVALID_OPTION: 请求 uv=true 或 up=false
+ *   - CTAP2_ERR_INVALID_OPTION: 请求 uv=true
+ *   - CTAP2_ERR_UP_REQUIRED: 请求 up=false，请平台改用 up=true 重试
  *   - CTAP2_ERR_NO_CREDENTIALS: allowList 中没有本设备为该 rp 签发的凭据
  *   - CTAP2_ERR_OPERATION_DENIED: 用户拒绝，或未注入到场回调
  *   - CTAP2_ERR_USER_ACTION_TIMEOUT: 等待用户到场超时
@@ -1099,8 +1117,12 @@ static uint8_t ctap2_cmd_get_assertion(const uint8_t *body, size_t body_len,
         return CTAP2_ERR_INVALID_OPTION;
     }
     if (p.up_false) {
-        ESP_LOGW(TAG, "平台请求不做用户到场(up=false)，本实现拒绝降级");
-        return CTAP2_ERR_INVALID_OPTION;
+        /* 与 MakeCredential 同理：回 UP_REQUIRED 而不是 INVALID_OPTION。
+           这一条尤其要紧——Chrome 的条件式 UI（自动填充里的通行密钥列表）正是
+           用 up=false 的 GetAssertion 来问"这台设备里有没有可用的凭据"，
+           回错状态码会让整条登录流程走进错误分支。 */
+        ESP_LOGI(TAG, "平台请求不做用户到场(up=false)，回复 UP_REQUIRED 请其改用 up=true");
+        return CTAP2_ERR_UP_REQUIRED;
     }
 
     /* ---- 3. 主密钥与 rpIdHash ---- */

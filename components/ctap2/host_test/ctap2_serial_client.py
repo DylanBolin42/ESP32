@@ -221,6 +221,7 @@ def run_negative_cases(dev) -> list:
         ("缺少 user 字段",           mc_request(TEST_RP_ID, TEST_USER_ID, omit_user=True), 0x14),
         ("请求常驻凭据 rk=true",     mc_request(TEST_RP_ID, TEST_USER_ID, options={"rk": True}), 0x2B),
         ("请求 uv=true",             mc_request(TEST_RP_ID, TEST_USER_ID, options={"uv": True}), 0x2C),
+        ("请求不做用户到场 up=false", mc_request(TEST_RP_ID, TEST_USER_ID, options={"up": False}), 0x3B),
         ("空请求体",                 b"\x01", 0x03),
     ]
 
@@ -469,7 +470,10 @@ def run_ga_negative_cases(dev, cred_id: bytes) -> list:
         ("本设备凭据挪用到其它 rp",       ga_request("evil.example", real), 0x2E),
         ("缺少 clientDataHash",           ga_request(TEST_RP_ID, real, omit_cdh=True), 0x14),
         ("缺少 rpId",                     ga_request(None, real, omit_rp=True), 0x14),
-        ("请求不做用户到场 up=false",     ga_request(TEST_RP_ID, real, options={"up": False}), 0x2C),
+        # up=false 必须回 UP_REQUIRED(0x3B) 而不是 INVALID_OPTION(0x2C)：
+        # Chrome 的条件式 UI 与能力探测都靠这个状态码来区分"这台设备需要按键"
+        # 与"这个选项它不认识"，回错会让整条流程走进错误分支。
+        ("请求不做用户到场 up=false",     ga_request(TEST_RP_ID, real, options={"up": False}), 0x3B),
         ("请求 uv=true",                  ga_request(TEST_RP_ID, real, options={"uv": True}), 0x2C),
         ("带 pinAuth",                    ga_request(TEST_RP_ID, real, pin_auth=b"\x00" * 16, pin_protocol=1), 0x2B),
         ("有 pinProtocol 无 pinAuth",     ga_request(TEST_RP_ID, real, pin_protocol=1), 0x14),
