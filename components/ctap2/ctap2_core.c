@@ -103,7 +103,9 @@ static uint8_t up_result_to_status(ctap2_up_result_t up) {
  *     不声明 uv（避免被平台当成自带用户验证的设备而绕过宿主 PIN）。
  *   - 0x05 maxMsgSize：告知平台本实现接受的净荷上限。
  *   - 0x09 transports ["usb"]：当前真实可用的传输。
- *   - 0x0A algorithms [{kty:EC2, alg:ES256}]：只支持 ES256。
+ *   - 0x0A algorithms [{"alg":ES256, "type":"public-key"}]：只支持 ES256。
+ *     注意这里用的是**字符串键**（WebAuthn 的 PublicKeyCredentialParameters），
+ *     不是 COSE_Key 的整数键——具体原因见该字段的编码处。
  * 返回哪些值：
  *   - CTAP2_OK: 成功
  *   - CTAP2_ERR_PROCESSING: 输出缓冲区不足（几乎不可能，GetInfo 响应很小）
@@ -140,8 +142,17 @@ static uint8_t ctap2_cmd_get_info(uint8_t *resp, size_t cap, size_t *out_len) {
     cbor_enc_uint(&e, 0x0A);                /* algorithms */
     cbor_enc_array_begin(&e);
     cbor_enc_map_begin(&e);
-    cbor_enc_int(&e, 1); cbor_enc_int(&e, 2);   /* kty: EC2   */
-    cbor_enc_int(&e, 3); cbor_enc_int(&e, -7);  /* alg: ES256 */
+    /* 这里是全文件唯一一处**不用 COSE_Key 整数键**的地方，而且踩过坑：
+       GetInfo 的 algorithms 是 WebAuthn 的 PublicKeyCredentialParameters，
+       用字符串键 "alg" / "type"；写成 COSE 的 {1:2, 3:-7} 会让 Chrome 的
+       ReadCTAPGetInfoResponse 解析失败（它强求 "type" 键存在），进而把**整个**
+       GetInfo 响应丢掉，最终判定"这台设备只支持 U2F"，注册直接失败。
+
+       最难受的是这个错误在客户端侧很难被发现：python-fido2 解析这段是宽容的，
+       本仓库自己的测试当时也特意容忍了两种键形，两边都把它盖住了。
+       规范序要求 "alg"(4 字节) 在 "type"(5 字节) 之前。 */
+    cbor_enc_tstr(&e, "alg");  cbor_enc_int(&e, COSE_ALG_ES256);
+    cbor_enc_tstr(&e, "type"); cbor_enc_tstr(&e, "public-key");
     cbor_enc_map_end(&e);
     cbor_enc_array_end(&e);
 

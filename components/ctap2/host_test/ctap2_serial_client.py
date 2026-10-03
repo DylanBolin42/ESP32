@@ -586,11 +586,28 @@ def check_info(ctap2) -> list:
         problems.append(f"options.up 应为 True: {info.options}")
     if info.options.get("rk") is not False:
         problems.append(f"options.rk 应为 False（本轮非常驻凭据）: {info.options}")
-    es256 = [a for a in info.algorithms if cose_get(a, 3) == -7]
-    if not es256:
-        problems.append(f"algorithms 中未见 ES256(COSE alg -7): {info.algorithms}")
-    elif cose_get(es256[0], 1) != 2:
-        problems.append(f"ES256 条目的 kty 应为 2(EC2): {es256[0]}")
+    # GetInfo 的 algorithms 是 WebAuthn 的 PublicKeyCredentialParameters，
+    # 必须用**字符串键** "alg" / "type"。
+    #
+    # 这里刻意**不用**上面那个宽容的 cose_get()：它同时接受整数键与字符串键，
+    # 而正是这份宽容让一个真实缺陷溜了过去——固件当时发的是 COSE 的整数键
+    # {1:2, 3:-7}，python-fido2 解析得下去，本测试也认，于是两边都没报错；
+    # 直到真的拿 Chrome 去跑，Chrome 的 ReadCTAPGetInfoResponse 强求 "type" 键、
+    # 解析失败后把整个 GetInfo 响应丢掉，判定"这台设备只支持 U2F"，注册才失败。
+    # 教训是：客户端宽容不等于规范允许，断言该严格的地方就得严格。
+    if not info.algorithms:
+        problems.append("algorithms 为空")
+    else:
+        a0 = info.algorithms[0]
+        if not isinstance(a0, dict) or "alg" not in a0 or "type" not in a0:
+            problems.append(
+                f"algorithms 条目必须是带字符串键 'alg'/'type' 的映射，实际 {a0!r}"
+                "（发成 COSE 整数键会被 Chrome 拒绝并降级为 U2F）")
+        else:
+            if a0["type"] != "public-key":
+                problems.append(f"algorithms[0]['type'] 应为 'public-key': {a0!r}")
+            if a0["alg"] != -7:
+                problems.append(f"algorithms[0]['alg'] 应为 -7(ES256): {a0!r}")
     if "usb" not in info.transports:
         problems.append(f"transports 缺少 usb: {info.transports}")
     return problems
