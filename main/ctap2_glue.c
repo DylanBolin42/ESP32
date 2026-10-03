@@ -10,6 +10,7 @@
  *   - 在超时内**短按**（按下后在 3 秒内松开）  → 确认
  *   - 按下并**长按超过 3 秒**                  → 拒绝
  *   - 全程未按下                               → 超时
+ *   - 主机撤销了这次请求（浏览器里点了取消）   → 立即放弃
  * 长按作为"拒绝"是刻意选的：拒绝是一个需要更有意识才能做出的动作，
  * 误触不会导致误确认，而误触导致误拒绝只是让用户重试一次。
  */
@@ -25,6 +26,7 @@
 
 #include "ctap2/ctap2.h"
 #include "ctap2/ctap2_env.h"
+#include "ctap2/ctaphid.h"
 
 #include "hal_layer/button_hal.h"
 
@@ -61,13 +63,25 @@ static const char *TAG = "CTAP2_GLUE";
 static ctap2_up_result_t glue_user_presence(uint32_t timeout_ms) {
     uint32_t waited = 0;
 
-    /* 阶段一：等待按下 */
+    /* 阶段一：等待按下。
+       循环里同时盯主机的撤销：用户一点浏览器上的"取消"，主机就发
+       CTAPHID_CANCEL，CTAPHID 任务把它记进标志位。若不理会，用户会看着一个
+       已经取消的对话框再等满 30 秒，随后浏览器报的是超时——把"用户主动取消"
+       说成"设备没反应"，是错误归因。 */
     while (waited < timeout_ms) {
         if (button_hal_is_pressed(BUTTON_BOOT)) {
             break;
         }
+        if (ctaphid_cancel_requested()) {
+            ESP_LOGI(TAG, "主机已撤销本次请求");
+            return CTAP2_UP_CANCELLED;
+        }
         vTaskDelay(pdMS_TO_TICKS(UP_POLL_MS));
         waited += UP_POLL_MS;
+    }
+
+    if (ctaphid_cancel_requested()) {
+        return CTAP2_UP_CANCELLED;
     }
 
     if (!button_hal_is_pressed(BUTTON_BOOT)) {

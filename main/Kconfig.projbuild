@@ -1,0 +1,32 @@
+menu "CTAP2 传输选择"
+
+    choice CTAP2_TRANSPORT
+        prompt "CTAP2 使用的 USB 传输"
+        default CTAP2_TRANSPORT_SERIAL
+        help
+            ESP32-S3 只有一个 USB PHY（GPIO19/20），USB-Serial-JTAG 控制器与
+            USB-OTG 控制器互斥，因此这两者只能选一个，无法同时在位。
+
+        config CTAP2_TRANSPORT_SERIAL
+            bool "串口行协议（开发期）"
+            help
+                把 USB 口留作串口控制台，CTAP2 走主机侧的行协议
+                （">> <hex>" / "<< <hex>"，见 ctap2_serial_debug.c）。
+
+                好处是设备日志完整可见，可以用 python-fido2 这样的独立客户端
+                库把密码学部分驱动一遍。这是"先在看得见的地方把协议调通"
+                这一策略所依赖的模式，也是切到 HID 失败后的退路。
+
+        config CTAP2_TRANSPORT_USB_HID
+            bool "USB HID / CTAPHID（面向浏览器）"
+            help
+                把 USB 口交给 TinyUSB 做 CTAPHID，浏览器可以直接把它当成
+                安全密钥使用。
+
+                代价：串口控制台消失，设备日志只能经 CTAPHID 的厂商自定义
+                命令 0x40 取回（见 ctap2_logbuf.h）。另外 esptool 的自动复位
+                也会失效，重新刷机要靠 BOOT+PWR 手动进下载模式。
+
+    endchoice
+
+endmenu

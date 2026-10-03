@@ -561,6 +561,64 @@ def run_get_assertion(dev, ctap2, cred_id: bytes, pub_xy) -> list:
     return problems
 
 
+def check_info(ctap2) -> list:
+    """打印并逐项断言 GetInfo 的每一项声明，返回问题列表。
+
+    只确认"没抛异常"是不够的：那只能说明设备回了一段能被解析的字节。这里逐项
+    断言它**声明**的内容，与固件 ctap2_cmd_get_info() 里写死的取值对齐，否则
+    编码正确但取值偏移（例如算法表写错、位序标反）是查不出来的。
+    """
+    info = ctap2.info
+    print("=== authenticatorGetInfo 成功 ===")
+    print(f"  versions    : {info.versions}")
+    print(f"  aaguid      : {info.aaguid.hex()}")
+    print(f"  options     : {info.options}")
+    print(f"  max_msg_size: {info.max_msg_size}")
+    print(f"  transports  : {info.transports}")
+    print(f"  algorithms  : {info.algorithms}")
+
+    problems = []
+    if "FIDO_2_0" not in info.versions:
+        problems.append(f"versions 缺少 FIDO_2_0: {info.versions}")
+    if info.aaguid != EXPECTED_AAGUID:
+        problems.append(f"aaguid 不符: {info.aaguid.hex()} != {EXPECTED_AAGUID.hex()}")
+    if info.options.get("up") is not True:
+        problems.append(f"options.up 应为 True: {info.options}")
+    if info.options.get("rk") is not False:
+        problems.append(f"options.rk 应为 False（本轮非常驻凭据）: {info.options}")
+    es256 = [a for a in info.algorithms if cose_get(a, 3) == -7]
+    if not es256:
+        problems.append(f"algorithms 中未见 ES256(COSE alg -7): {info.algorithms}")
+    elif cose_get(es256[0], 1) != 2:
+        problems.append(f"ES256 条目的 kty 应为 2(EC2): {es256[0]}")
+    if "usb" not in info.transports:
+        problems.append(f"transports 缺少 usb: {info.transports}")
+    return problems
+
+
+def run_suite(dev, ctap2, want_mc: bool, want_ga: bool) -> list:
+    """跑 MakeCredential / GetAssertion 用例。
+
+    dev 既可以是 SerialCtapDevice，也可以是下面定义的那层 CTAPHID 适配——
+    它只需要提供 raw_exchange()。因此同一套断言在串口与 USB HID 两种传输下
+    跑的是同一份代码，切换传输不会"顺便"换了判定标准。
+    """
+    problems = []
+    if not (want_mc or want_ga):
+        return problems
+
+    problems += run_negative_cases(dev)
+    mc_problems, ids, keys = run_make_credential(dev, ctap2)
+    problems += mc_problems
+
+    if want_ga and ids:
+        problems += run_ga_negative_cases(dev, ids[0])
+        problems += run_get_assertion(dev, ctap2, ids[0], keys[0])
+    elif want_ga:
+        problems.append("没有可用的凭据，跳过 GetAssertion 用例")
+    return problems
+
+
 def main():
     global ECHO_DEVICE_LOGS
     if "--verbose" in sys.argv:
@@ -598,35 +656,7 @@ def main():
         print(f"响应不符合规范: {e}")
         raise SystemExit(1)
 
-    info = ctap2.info
-    print("=== authenticatorGetInfo 成功 ===")
-    print(f"  versions    : {info.versions}")
-    print(f"  aaguid      : {info.aaguid.hex()}")
-    print(f"  options     : {info.options}")
-    print(f"  max_msg_size: {info.max_msg_size}")
-    print(f"  transports  : {info.transports}")
-    print(f"  algorithms  : {info.algorithms}")
-
-    # 只确认"没抛异常"是不够的：那只能说明设备回了一段能被解析的字节。
-    # 这里逐项断言它**声明**的内容，与固件 ctap2_cmd_get_info() 里写死的取值对齐，
-    # 否则编码正确但取值偏移（例如算法表写错、位序标反）是查不出来的。
-    problems = []
-    if "FIDO_2_0" not in info.versions:
-        problems.append(f"versions 缺少 FIDO_2_0: {info.versions}")
-    if info.aaguid != EXPECTED_AAGUID:
-        problems.append(f"aaguid 不符: {info.aaguid.hex()} != {EXPECTED_AAGUID.hex()}")
-    if info.options.get("up") is not True:
-        problems.append(f"options.up 应为 True: {info.options}")
-    if info.options.get("rk") is not False:
-        problems.append(f"options.rk 应为 False（本轮非常驻凭据）: {info.options}")
-    es256 = [a for a in info.algorithms if cose_get(a, 3) == -7]
-    if not es256:
-        problems.append(f"algorithms 中未见 ES256(COSE alg -7): {info.algorithms}")
-    elif cose_get(es256[0], 1) != 2:
-        problems.append(f"ES256 条目的 kty 应为 2(EC2): {es256[0]}")
-    if "usb" not in info.transports:
-        problems.append(f"transports 缺少 usb: {info.transports}")
-
+    problems = check_info(ctap2)
     if problems:
         print("\n以下断言不通过：")
         for p in problems:
@@ -634,16 +664,9 @@ def main():
         raise SystemExit(1)
 
     # --ga 需要先有一条真实凭据，所以它顺带把注册流程也跑一遍。
-    if "--ga" in sys.argv or "--mc" in sys.argv:
-        problems += run_negative_cases(dev)
-        mc_problems, ids, keys = run_make_credential(dev, ctap2)
-        problems += mc_problems
-
-        if "--ga" in sys.argv and ids:
-            problems += run_ga_negative_cases(dev, ids[0])
-            problems += run_get_assertion(dev, ctap2, ids[0], keys[0])
-        elif "--ga" in sys.argv:
-            problems.append("没有可用的凭据，跳过 GetAssertion 用例")
+    problems += run_suite(dev, ctap2,
+                          want_mc=("--mc" in sys.argv or "--ga" in sys.argv),
+                          want_ga=("--ga" in sys.argv))
 
     dev.close()
 

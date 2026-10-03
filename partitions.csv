@@ -1,0 +1,18 @@
+# ESP32-S3（16MB flash）分区表
+#
+# 相对 IDF 默认的单应用分区表，多了两块，都是为了"出问题时还能看见发生了什么"：
+#
+#   ctaplog  日志镜像。USB 一旦起不来，设备既没有串口控制台、又连不上 CTAPHID，
+#            等于完全失明。日志写进 flash 后，可以在 ROM 下载模式下用 esptool
+#            整块读出来，不需要设备本身能工作。见 ctap2_logflash.h。
+#   coredump panic 时把崩溃现场写进 flash，事后用 `idf.py coredump-info` 解出
+#            调用栈。没有它，一次崩溃只留下一句"重启了"。
+#
+# nvs 的偏移与默认分区表保持一致（0x9000），这样刷入新分区表不会丢主密钥。
+#
+# Name,     Type, SubType,  Offset,   Size,     Flags
+nvs,        data, nvs,      0x9000,   0x6000,
+phy_init,   data, phy,      0xf000,   0x1000,
+factory,    app,  factory,  0x10000,  0x100000,
+ctaplog,    data, 0x40,     0x110000, 0x10000,
+coredump,   data, coredump, 0x120000, 0x10000,

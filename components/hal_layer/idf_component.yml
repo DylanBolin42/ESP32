@@ -1,0 +1,7 @@
+## USB HAL 需要 TinyUSB 才能做 CTAPHID。
+##
+## 为什么用托管组件而不是 IDF 自带：ESP-IDF v5.5 只带 USB Host/Device 协议栈
+## （components/usb），TinyUSB 本身在 IDF 5.x 起已移出，只能从组件仓库取。
+dependencies:
+  espressif/esp_tinyusb:
+    version: "^1.2.1"

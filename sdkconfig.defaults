@@ -17,6 +17,21 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 # CONFIG_ESP_CONSOLE_UART_DEFAULT is not set
 CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
 
+# ---- 分区表：改用自定义的 ----
+#
+# IDF 默认的单应用分区表里没有位置放"日志镜像"和"崩溃转储"，而这两样恰恰是
+# USB 起不来时唯一还能看到现场的手段（见 partitions.csv 与 ctap2_logflash.h）。
+# nvs 偏移与默认表一致（0x9000），换表不会丢已供给的主密钥。
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# ---- 崩溃转储写进 flash ----
+#
+# panic 时把现场写进 coredump 分区，事后用 `idf.py coredump-info` 解出调用栈。
+# 不走 UART 的原因很直接：USB 口被 TinyUSB 占着的时候，我们既没有串口控制台，
+# 也没有 UART 适配器，写到哪里都看不见。
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+
 # ---- Flash 容量：板上是 16MB ----
 #
 # 原配置沿用 IDF 默认的 2MB，与硬件不符（esptool 实测 Detected flash size: 16MB）。

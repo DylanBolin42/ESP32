@@ -47,6 +47,7 @@ typedef enum {
     CTAP2_UP_CONFIRMED = 0, /**< 用户已确认 */
     CTAP2_UP_DENIED,        /**< 用户明确拒绝 */
     CTAP2_UP_TIMEOUT,       /**< 等待超时，用户未作出反应 */
+    CTAP2_UP_CANCELLED,     /**< 主机取消了这次操作（如浏览器里点了"取消"） */
 } ctap2_up_result_t;
 
 /**
@@ -98,6 +99,41 @@ void ctap2_set_user_presence_handler(ctap2_user_presence_fn fn);
  * 做哪些处理：记录回调指针。应在处理任何 CTAP2 请求之前调用。
  */
 void ctap2_set_master_key_loader(ctap2_mkek_load_fn fn);
+
+/* ========================================================================= */
+/*                      CTAPHID 传输帧的发送出口（可选）                      */
+/* ========================================================================= */
+
+/** CTAPHID 固定报文长度：USB HID 中断端点一包 64 字节，无处可改 */
+#define CTAP2_HID_REPORT_SIZE 64
+
+/**
+ * @brief CTAPHID 报文的发送回调
+ *
+ * @details
+ * 传入参数：
+ *   - report: [in] 恰好 CTAP2_HID_REPORT_SIZE 字节的一包报文
+ *   - timeout_ms: [in] 等待发送端点可用的上限
+ * 做哪些处理：由集成方把这一包交给 USB HID 中断端点发出。因为端点一次只能
+ *            挂一包，发送方必须**阻塞等待上一包发完**再发下一包，所以这里
+ *            需要一个超时而不是"尽力而为"——不然 CTAPHID 的分包会静默丢包，
+ *            表现为主机侧随机收到半条消息，极难定位。
+ *            超时后返回 false，调用方会放弃本次响应（主机随后超时重试）。
+ * 返回哪些值：
+ *   - true: 已提交发送
+ *   - false: 超时或 USB 未就绪
+ */
+typedef bool (*ctap2_hid_write_fn)(const uint8_t *report, uint32_t timeout_ms);
+
+/**
+ * @brief 注入 CTAPHID 报文发送回调
+ *
+ * @details
+ * 传入参数：
+ *   - fn: [in] 回调函数；传 NULL 表示摘除
+ * 做哪些处理：记录回调指针。未注入时 CTAPHID 层会拒绝启动而不是空转。
+ */
+void ctap2_set_hid_writer(ctap2_hid_write_fn fn);
 
 /**
  * @brief 生成一枚新的设备主密钥

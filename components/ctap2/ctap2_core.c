@@ -73,6 +73,10 @@ static uint8_t up_result_to_status(ctap2_up_result_t up) {
     switch (up) {
         case CTAP2_UP_CONFIRMED: return CTAP2_OK;
         case CTAP2_UP_TIMEOUT:   return CTAP2_ERR_USER_ACTION_TIMEOUT;
+        /* 主机侧撤销与"用户拒绝"是两回事：前者是平台自己放弃的，报成
+           OPERATION_DENIED 会让浏览器显示"用户拒绝了这次操作"，把一次超时/取消
+           说成用户主动拒绝，是错误归因。 */
+        case CTAP2_UP_CANCELLED: return CTAP2_ERR_KEEPALIVE_CANCEL;
         case CTAP2_UP_DENIED:
         default:                 return CTAP2_ERR_OPERATION_DENIED;
     }
