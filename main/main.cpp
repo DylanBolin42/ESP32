@@ -18,6 +18,8 @@ static const char *TAG = "MAIN_ENTRY";
 extern "C" esp_err_t apps_register_all(void);
 /* 开发期串口 CTAP2 调试通道，实现在 ctap2_serial_debug.c */
 extern "C" void ctap2_serial_debug_start(void);
+/* CTAP2 与本板环境的接线（按键到场 + NVS 主密钥），实现在 ctap2_glue.c */
+extern "C" esp_err_t ctap2_glue_init(void);
 
 /**
  * @brief Phase 5 SecurityService & pico-fido2 解耦集成测试
@@ -108,6 +110,13 @@ extern "C" void app_main(void) {
 
     // 执行 Phase 6 App 调度与画布生命周期轮转测试
     run_phase6_app_rotation_test();
+
+    // 把 CTAP2 接到本板环境：注入 BOOT 键到场确认与 NVS 主密钥存储，
+    // 首次启动时供给主密钥。必须先于串口调试通道，否则第一条 MakeCredential
+    // 会因为主密钥未就绪而被拒。
+    if (ctap2_glue_init() != ESP_OK) {
+        ESP_LOGE(TAG, "CTAP2 接线失败——认证器将拒绝签发凭据");
+    }
 
     // 启动串口 CTAP2 调试通道。刻意放在所有启动日志之后：
     // 一旦 USB 口交给 TinyUSB 做 CTAPHID，串口就没了，密码学必须先在串口上

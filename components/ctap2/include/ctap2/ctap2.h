@@ -45,30 +45,46 @@ extern "C" {
 
 /* ========================================================================= */
 /*                                 CTAP 状态码                               */
+/*                                                                            */
+/* 数值以 CTAP 2.1 规范为准，已用 python-fido2 的 CtapError 枚举逐条核对过。   */
+/* 这类常量一旦写错，只会表现为"平台对错误的解释不对"，而不会编译报错，        */
+/* 因此核对照抄是必要的：0x19 曾在本文件里被误标为 INVALID_CBOR_TYPE，         */
+/* 0x23 被误标为 USER_ACTION_TIMEOUT，两个名字都挂到了错误的数值上。           */
 /* ========================================================================= */
 #define CTAP2_OK                            0x00  /**< 成功 */
 #define CTAP1_ERR_INVALID_COMMAND           0x01  /**< 命令未实现 */
 #define CTAP1_ERR_INVALID_PARAMETER         0x02  /**< 参数非法 */
 #define CTAP1_ERR_INVALID_LENGTH            0x03  /**< 长度非法 */
+#define CTAP1_ERR_INVALID_SEQ               0x04  /**< 消息序号错乱 */
+#define CTAP1_ERR_TIMEOUT                   0x05  /**< 超时 */
+#define CTAP1_ERR_CHANNEL_BUSY              0x06  /**< 通道忙 */
+
 #define CTAP2_ERR_CBOR_UNEXPECTED_TYPE      0x11  /**< CBOR 类型不符 */
 #define CTAP2_ERR_INVALID_CBOR              0x12  /**< CBOR 结构非法 */
 #define CTAP2_ERR_MISSING_PARAMETER         0x14  /**< 缺少必需参数 */
 #define CTAP2_ERR_LIMIT_EXCEEDED            0x15  /**< 超出容量上限 */
-#define CTAP2_ERR_INVALID_CBOR_TYPE         0x19  /**< 期望的 CBOR 类型不符 */
+#define CTAP2_ERR_CREDENTIAL_EXCLUDED       0x19  /**< 凭据已在 excludeList 中 */
 #define CTAP2_ERR_PROCESSING                0x21  /**< 内部处理失败 */
 #define CTAP2_ERR_INVALID_CREDENTIAL        0x22  /**< 凭据 ID 非法 */
-#define CTAP2_ERR_USER_ACTION_TIMEOUT       0x23  /**< 用户到场超时 */
+#define CTAP2_ERR_USER_ACTION_PENDING       0x23  /**< 正在等待用户动作 */
 #define CTAP2_ERR_UNSUPPORTED_ALGORITHM     0x26  /**< 不支持的算法 */
 #define CTAP2_ERR_OPERATION_DENIED          0x27  /**< 用户拒绝 */
+#define CTAP2_ERR_KEY_STORE_FULL            0x28  /**< 常驻凭据存储已满 */
 #define CTAP2_ERR_UNSUPPORTED_OPTION        0x2B  /**< 不支持的选项 */
 #define CTAP2_ERR_INVALID_OPTION            0x2C  /**< 选项取值非法 */
 #define CTAP2_ERR_KEEPALIVE_CANCEL          0x2D  /**< 被取消 */
 #define CTAP2_ERR_NO_CREDENTIALS            0x2E  /**< 无可匹配凭据 */
+#define CTAP2_ERR_USER_ACTION_TIMEOUT       0x2F  /**< 等待用户到场超时 */
 #define CTAP2_ERR_NOT_ALLOWED               0x30  /**< 当前状态下不允许 */
 #define CTAP2_ERR_PIN_INVALID               0x31  /**< PIN 错误 */
+#define CTAP2_ERR_REQUEST_TOO_LARGE         0x39  /**< 请求过大 */
+#define CTAP2_ERR_UP_REQUIRED               0x3B  /**< 需要用户到场 */
 
 /** 本实现接受的 CTAP2 请求/响应净荷上限 */
 #define CTAP2_MAX_MSG_SIZE  1024
+
+/** COSE 算法标识：ES256（ECDSA over P-256 with SHA-256） */
+#define COSE_ALG_ES256      (-7)
 
 /**
  * @brief 本认证器的 AAGUID
@@ -76,6 +92,22 @@ extern "C" {
  *          这里用一个可读的自定义值：ASCII "ESP3-S3Passkey!\0"。
  */
 extern const uint8_t ctap2_aaguid[16];
+
+/**
+ * @brief 初始化 CTAP2 子系统
+ *
+ * @details
+ * 传入参数：无
+ * 做哪些处理：初始化密码学子系统（熵源、DRBG、P-256 曲线）。幂等，可重复调用。
+ *            必须在处理任何需要密码学的命令之前调用；GetInfo 不依赖它，
+ *            但 MakeCredential / GetAssertion 会。
+ *            未初始化时这些命令返回 CTAP2_ERR_PROCESSING，**不会**退化成
+ *            使用固定或可预测的密钥。
+ * 返回哪些值：
+ *   - true: 就绪
+ *   - false: 初始化失败，或此前初始化已失败
+ */
+bool ctap2_init(void);
 
 /**
  * @brief CTAP2 核心分发入口

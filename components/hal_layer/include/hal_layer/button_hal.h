@@ -42,6 +42,28 @@ esp_err_t button_hal_init(void);
  */
 bool button_hal_is_pressed(button_id_t btn_id);
 
+/**
+ * @brief 临时把指定 GPIO 配成输入并读一次电平（板级定位用）
+ *
+ * @details
+ * 传入参数：
+ *   - pin: [in] GPIO 编号
+ *   - out_low: [out] true 表示读到低电平（按键类信号通常低电平有效）
+ * 做哪些处理：把引脚配成带上拉的输入后读一次电平。
+ *
+ * 这个函数存在的理由：本仓库的 board_config.h 与 Waveshare 官方引脚表对不上
+ * （例如 I2C 官方为 GPIO15/14，而本仓库写的是 3/4），因此"某个信号到底接在
+ * 哪根引脚上"不能靠查表确定，只能实测。它**会覆盖该引脚原有的复用配置**，
+ * 属于 bring-up 工具，正常运行路径不应调用。
+ *
+ * 会拒绝若干危险引脚：19/20（原生 USB）、26–37（SPI flash / PSRAM）、
+ * 43/44（UART0）。对它们返回 ESP_ERR_INVALID_ARG，而不是把系统搞挂。
+ * 返回哪些值：
+ *   - ESP_OK: 读取成功，out_low 有效
+ *   - ESP_ERR_INVALID_ARG: 引脚编号不在允许探测的范围内
+ */
+esp_err_t button_hal_probe_pin(int pin, bool *out_low);
+
 #ifdef __cplusplus
 }
 #endif
