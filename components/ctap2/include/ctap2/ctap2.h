@@ -14,8 +14,9 @@
  * 调通、最后一步才切 USB"这一策略得以成立的前提。
  *
  * 本轮实现范围（按共识）：
- *   - authenticatorGetInfo      已实现
- *   - authenticatorMakeCredential / GetAssertion  见后续提交
+ *   - authenticatorGetInfo          已实现
+ *   - authenticatorMakeCredential   已实现（none attestation，仅 ES256）
+ *   - authenticatorGetAssertion     已实现（从 allowList 中挑选本设备签发的凭据）
  *   - clientPIN / reset / getNextAssertion / selection  未实现，返回不支持
  *   - attestation 采用 none（不需要 AAGUID 证书链）
  *   - 仅 ES256 (COSE alg -7, P-256)

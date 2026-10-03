@@ -10,6 +10,8 @@
 用法:
     ctap2_serial_client.py [串口]            默认 /dev/ttyACM0
     ctap2_serial_client.py [串口] --raw 01   发送任意明文请求（十六进制）
+    ctap2_serial_client.py [串口] --mc       加上 MakeCredential 用例（需按 2 次键）
+    ctap2_serial_client.py [串口] --ga       加上 GetAssertion 用例（含 --mc，共按 3 次键）
 """
 
 import hashlib
@@ -161,6 +163,10 @@ TEST_CLIENT_DATA_HASH = hashlib.sha256(b"ctap2-serial-client").digest()
 _P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
 _P256_A = _P256_P - 3
 _P256_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+# P-256 群的阶与生成元，供下面的独立 ECDSA 验签使用
+_P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+_P256_GX = 0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296
+_P256_GY = 0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5
 
 
 def p256_on_curve(x: int, y: int) -> bool:
@@ -231,8 +237,8 @@ def run_negative_cases(dev) -> list:
     return problems
 
 
-def verify_credential(resp, rp_id: str, problems: list, label: str) -> bytes:
-    """逐项校验一条 MakeCredential 响应，返回其中的凭据 ID。"""
+def verify_credential(resp, rp_id: str, problems: list, label: str):
+    """逐项校验一条 MakeCredential 响应，返回 (凭据 ID, 公钥坐标 (x, y))。"""
     ad = resp.auth_data
 
     if resp.fmt != "none":
@@ -259,7 +265,7 @@ def verify_credential(resp, rp_id: str, problems: list, label: str) -> bytes:
     cd = ad.credential_data
     if cd is None:
         problems.append(f"{label}: 无凭据数据")
-        return b""
+        return b"", None
 
     if bytes(cd.aaguid) != EXPECTED_AAGUID:
         problems.append(f"{label}: aaguid 不符: {bytes(cd.aaguid).hex()}")
@@ -287,7 +293,7 @@ def verify_credential(resp, rp_id: str, problems: list, label: str) -> bytes:
     print(f"       公钥 x = {x:064x}")
     print(f"       公钥 y = {y:064x}")
     print(f"       曲线方程校验: {'通过' if on_curve else '不通过'}")
-    return bytes(cd.credential_id)
+    return bytes(cd.credential_id), (x, y)
 
 
 def run_make_credential(dev, ctap2) -> list:
@@ -309,7 +315,7 @@ def run_make_credential(dev, ctap2) -> list:
     print(">>> 接下来会连续签发两条凭据，每次都需要按一下 BOOT 键 <<<")
     print(">>> 短按 = 确认；按住超过 3 秒 = 拒绝；30 秒不按 = 超时 <<<\n")
 
-    ids = []
+    ids, keys = [], []
     for i in (1, 2):
         print(f"  [{i}/2] 请在设备上短按 BOOT 键确认 ...", flush=True)
         t0 = time.time()
@@ -320,7 +326,9 @@ def run_make_credential(dev, ctap2) -> list:
             print(f"        失败: 0x{e.code:02x} ({e})")
             break
         print(f"        完成，用时 {time.time() - t0:.1f}s")
-        ids.append(verify_credential(resp, TEST_RP_ID, problems, f"第 {i} 条"))
+        cid, xy = verify_credential(resp, TEST_RP_ID, problems, f"第 {i} 条")
+        ids.append(cid)
+        keys.append(xy)
 
     # 两条凭据必须不同。这条检查针对的是 GCM 的 IV 重用：同一主密钥下
     # 若 IV 固定，密文会暴露明文异或关系并彻底破坏认证性，而这在"只签发一条"
@@ -331,6 +339,225 @@ def run_make_credential(dev, ctap2) -> list:
     elif len(ids) == 2:
         print(f"  IV 随机性: 两条凭据 ID 不同，通过")
 
+    return problems, ids, keys
+
+
+# ---------------------------------------------------------------------------
+# authenticatorGetAssertion 验证
+# ---------------------------------------------------------------------------
+
+# 本文件里唯一的一段"自己动手做密码学"：一份纯整数运算的 ECDSA P-256 验签。
+#
+# 为什么要再多写这一份：断言签名是整个认证器最关键的输出——它一旦算错，
+# 平台就是拒绝登录，而"设备说签了"和"签名真的能验过"是两回事。用 python-fido2
+# 的 CoseKey.verify() 验签虽然也能发现错误，但它和被测设备一样依赖规范的具体
+# 解释；这里再加一份不依赖任何库、直接按 ECDSA 定义逐步算的实现，任何一方
+# 算错都会露馅。这一段不 import 任何第三方模块。
+
+
+def _ec_add(P, Q):
+    """椭圆曲线点加，(x, y) 元组；None 表示无穷远点。"""
+    if P is None:
+        return Q
+    if Q is None:
+        return P
+    if P[0] == Q[0] and (P[1] + Q[1]) % _P256_P == 0:
+        return None                                 # 互为逆元，和为无穷远点
+    if P == Q:
+        lam = (3 * P[0] * P[0] + _P256_A) * pow(2 * P[1], -1, _P256_P) % _P256_P
+    else:
+        lam = (Q[1] - P[1]) * pow(Q[0] - P[0], -1, _P256_P) % _P256_P
+    x = (lam * lam - P[0] - Q[0]) % _P256_P
+    y = (lam * (P[0] - x) - P[1]) % _P256_P
+    return (x, y)
+
+
+def _ec_mul(k, P):
+    """标量乘，double-and-add。"""
+    R = None
+    while k:
+        if k & 1:
+            R = _ec_add(R, P)
+        P = _ec_add(P, P)
+        k >>= 1
+    return R
+
+
+def ecdsa_p256_verify(pub_xy, digest: bytes, sig: bytes) -> bool:
+    """按 ECDSA 定义验证裸 r||s 签名。
+
+    步骤即 FIPS 186-4 的验签算法：w = s⁻¹ mod n，u1 = z·w，u2 = r·w，
+    计算 u1·G + u2·Q，判断其 x 坐标 mod n 是否等于 r。
+    """
+    if len(sig) != 64:
+        return False
+    r = int.from_bytes(sig[:32], "big")
+    s = int.from_bytes(sig[32:], "big")
+    if not (1 <= r < _P256_N and 1 <= s < _P256_N):
+        return False
+
+    z = int.from_bytes(digest, "big")
+    w = pow(s, -1, _P256_N)
+    u1 = z * w % _P256_N
+    u2 = r * w % _P256_N
+
+    X = _ec_add(_ec_mul(u1, (_P256_GX, _P256_GY)), _ec_mul(u2, pub_xy))
+    if X is None:
+        return False
+    return X[0] % _P256_N == r
+
+
+def raw_sig_to_der(raw: bytes) -> bytes:
+    """把裸 r||s 签名转成 DER SEQUENCE。
+
+    这一步是**迁就 python-fido2 2.2.1**，不是修正设备的输出。CTAP2 与 WebAuthn
+    规定的线上格式就是裸 r||s，设备发的也是裸 r||s；但 fido2 2.2.1 的
+    CoseKey.verify() 把签名原样转交给 cryptography 的 verify()，而后者只认 DER
+    （已实测：同一份签名的两种编码，只有 DER 能过）。所以想借它的验签实现交叉
+    验证，就得自己转一次。
+
+    换句话说，真正"按线上字节"验签的是上面那份纯 Python 实现；fido2 这一路
+    验的是转换后的等价签名，用来确认 ECDSA 本身没算错。
+    """
+    def _enc(v: int) -> bytes:
+        b = v.to_bytes(32, "big").lstrip(b"\x00") or b"\x00"
+        if b[0] & 0x80:
+            b = b"\x00" + b                     # DER 整数是有符号的，最高位为 1 要补零
+        return b"\x02" + bytes([len(b)]) + b
+
+    body = _enc(int.from_bytes(raw[:32], "big")) + _enc(int.from_bytes(raw[32:], "big"))
+    return b"\x30" + bytes([len(body)]) + body
+
+
+TEST_ASSERTION_CDH = hashlib.sha256(b"ctap2-serial-client-assertion").digest()
+
+
+def ga_request(rp_id, allow_list=None, options=None, pin_auth=None,
+               pin_protocol=None, omit_rp=False, omit_cdh=False) -> bytes:
+    """按规范构造一条 GetAssertion 请求（命令字节 0x02 + 规范序 CBOR）。"""
+    req = {}
+    if not omit_rp:
+        req[0x01] = rp_id
+    if not omit_cdh:
+        req[0x02] = TEST_ASSERTION_CDH
+    if allow_list is not None:
+        req[0x03] = allow_list
+    if options:
+        req[0x05] = options
+    if pin_auth is not None:
+        req[0x06] = pin_auth
+    if pin_protocol is not None:
+        req[0x07] = pin_protocol
+    return b"\x02" + cbor2.dumps(req, canonical=True)
+
+
+def run_ga_negative_cases(dev, cred_id: bytes) -> list:
+    """GetAssertion 的错误路径。
+
+    全部在"用户到场"之前返回，所以不需要按键。最后一个用例是重点：
+    它拿一条**本设备真实签发**的凭据去请求另一个 rp 的断言，设备必须拒绝。
+    这正是把 rpIdHash 封进凭据 ID 的意义——否则任何一个网站拿到别站的凭据 ID
+    就能冒充用户登录。
+    """
+    real = [{"type": "public-key", "id": cred_id}]
+    zeros = [{"type": "public-key", "id": bytes(93)}]
+
+    cases = [
+        ("无 allowList（要求可发现凭据）", ga_request(TEST_RP_ID), 0x2E),
+        ("allowList 是别的设备的凭据",    ga_request(TEST_RP_ID, zeros), 0x2E),
+        ("凭据 ID 长度非法",              ga_request(TEST_RP_ID, [{"type": "public-key", "id": b"\x01" * 10}]), 0x2E),
+        ("本设备凭据挪用到其它 rp",       ga_request("evil.example", real), 0x2E),
+        ("缺少 clientDataHash",           ga_request(TEST_RP_ID, real, omit_cdh=True), 0x14),
+        ("缺少 rpId",                     ga_request(None, real, omit_rp=True), 0x14),
+        ("请求不做用户到场 up=false",     ga_request(TEST_RP_ID, real, options={"up": False}), 0x2C),
+        ("请求 uv=true",                  ga_request(TEST_RP_ID, real, options={"uv": True}), 0x2C),
+        ("带 pinAuth",                    ga_request(TEST_RP_ID, real, pin_auth=b"\x00" * 16, pin_protocol=1), 0x2B),
+        ("有 pinProtocol 无 pinAuth",     ga_request(TEST_RP_ID, real, pin_protocol=1), 0x14),
+        ("空请求体",                      b"\x02", 0x03),
+    ]
+
+    problems = []
+    print("\n=== GetAssertion 错误路径（无需按键）===")
+    for name, req, expect in cases:
+        resp = dev.raw_exchange(req)
+        got = resp[0]
+        ok = (got == expect)
+        print(f"  {'✓' if ok else '✗'} {name:<28} 期望 0x{expect:02x}  实际 0x{got:02x}"
+              + ("" if ok else f"   净荷={resp[1:].hex()}"))
+        if not ok:
+            problems.append(f"{name}: 期望状态码 0x{expect:02x}，实际 0x{got:02x}")
+    return problems
+
+
+def run_get_assertion(dev, ctap2, cred_id: bytes, pub_xy) -> list:
+    """GetAssertion 正向用例：用刚注册的凭据请求一次断言，并验证签名。"""
+    problems = []
+    allow = [{"type": "public-key", "id": cred_id}]
+
+    print("\n=== GetAssertion 正向用例 ===")
+    print(">>> 请在设备上短按 BOOT 键确认 <<<\n")
+    print("  [1/1] 等待设备...", flush=True)
+
+    t0 = time.time()
+    try:
+        resp = ctap2.get_assertion(TEST_RP_ID, TEST_ASSERTION_CDH, allow)
+    except CtapError as e:
+        problems.append(f"断言被拒绝: 0x{e.code:02x} ({e})")
+        print(f"        失败: 0x{e.code:02x} ({e})")
+        return problems
+
+    print(f"        完成，用时 {time.time() - t0:.1f}s")
+
+    got_id = bytes(resp.credential.get("id", b""))
+    if got_id != cred_id:
+        problems.append(f"响应中的凭据 ID 与请求的不符: {got_id.hex()[:24]}...")
+
+    ad = bytes(resp.auth_data)
+    if len(ad) != 37:
+        problems.append(f"断言 authData 应为 37 字节（无凭据数据），实际 {len(ad)}")
+
+    if ad[:32] != hashlib.sha256(TEST_RP_ID.encode()).digest():
+        problems.append("断言 authData 的 rpIdHash 不符")
+
+    flags = ad[32]
+    if not (flags & 0x01):
+        problems.append("断言 UP 位未置位")
+    if flags & 0x40:
+        problems.append("断言不应置 AT 位——断言不携带凭据数据")
+    if flags & 0x04:
+        problems.append("断言 UV 位被置位——本设备不做用户验证")
+
+    counter = int.from_bytes(ad[33:37], "big")
+    if counter != 0:
+        problems.append(f"断言 signCount 应为 0（无状态设计），实际 {counter}")
+
+    if len(resp.signature) != 64:
+        problems.append(f"签名应为 64 字节裸 r||s，实际 {len(resp.signature)}")
+
+    # 验签。两份独立实现都要通过：
+    #   1) 本文件的纯 Python ECDSA；
+    #   2) python-fido2 的 CoseKey.verify()。
+    digest = hashlib.sha256(ad + TEST_ASSERTION_CDH).digest()
+    mine = ecdsa_p256_verify(pub_xy, digest, resp.signature)
+    if not mine:
+        problems.append("签名未通过本文件的独立 ECDSA 验签")
+
+    theirs = True
+    try:
+        from fido2.cose import CoseKey
+
+        pk = CoseKey.parse({1: 2, 3: -7, -1: 1,
+                            -2: pub_xy[0].to_bytes(32, "big"),
+                            -3: pub_xy[1].to_bytes(32, "big")})
+        pk.verify(ad + TEST_ASSERTION_CDH, raw_sig_to_der(resp.signature))
+    except Exception as e:                                   # noqa: BLE001
+        theirs = False
+        problems.append(f"签名未通过 python-fido2 验签: {e}")
+
+    print(f"        authData {len(ad)} 字节  flags=0x{flags:02x}  signCount={counter}")
+    print(f"        签名 {len(resp.signature)} 字节  {resp.signature.hex()[:24]}...")
+    print(f"        独立 ECDSA 验签: {'通过' if mine else '不通过'}")
+    print(f"        python-fido2 验签: {'通过' if theirs else '不通过'}")
     return problems
 
 
@@ -406,9 +633,17 @@ def main():
             print("  - " + p)
         raise SystemExit(1)
 
-    if "--mc" in sys.argv:
+    # --ga 需要先有一条真实凭据，所以它顺带把注册流程也跑一遍。
+    if "--ga" in sys.argv or "--mc" in sys.argv:
         problems += run_negative_cases(dev)
-        problems += run_make_credential(dev, ctap2)
+        mc_problems, ids, keys = run_make_credential(dev, ctap2)
+        problems += mc_problems
+
+        if "--ga" in sys.argv and ids:
+            problems += run_ga_negative_cases(dev, ids[0])
+            problems += run_get_assertion(dev, ctap2, ids[0], keys[0])
+        elif "--ga" in sys.argv:
+            problems.append("没有可用的凭据，跳过 GetAssertion 用例")
 
     dev.close()
 
@@ -421,10 +656,15 @@ def main():
     print("\n通过：python-fido2 接受本设备为 FIDO2 认证器。")
     print("      - strict_cbor 生效：响应被独立实现按规范序重编码后逐字节比对一致；")
     print("      - GetInfo 声明字段逐项断言通过。")
-    if "--mc" in sys.argv:
+    if "--mc" in sys.argv or "--ga" in sys.argv:
         print("      - MakeCredential 错误路径状态码逐项符合规范；")
         print("      - 签发的凭据经逐项校验：rpIdHash、UP/AT/UV 标志位、signCount、")
-        print("        aaguid、凭据 ID 长度，且公钥点由独立实现验证落在 P-256 曲线上。")
+        print("        aaguid、凭据 ID 长度，且公钥点由独立实现验证落在 P-256 曲线上；")
+        print("      - 两条凭据 ID 不同，确认 GCM IV 每次重新随机化。")
+    if "--ga" in sys.argv:
+        print("      - GetAssertion 错误路径状态码逐项符合规范，其中一条是")
+        print("        \"本设备签发的凭据挪到其它 rp\"——被 rpIdHash 绑定挡下；")
+        print("      - 断言签名同时通过本文件纯 Python 的 ECDSA 验签与 python-fido2。")
 
 
 if __name__ == "__main__":

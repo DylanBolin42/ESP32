@@ -720,6 +720,473 @@ static uint8_t ctap2_cmd_make_credential(const uint8_t *body, size_t body_len,
 }
 
 /* ========================================================================= */
+/*                      authenticatorGetAssertion (0x02)                     */
+/* ========================================================================= */
+
+/** rpId 的长度上限，与 MakeCredential 保持同一取值 */
+#define GA_RP_ID_MAX 256
+
+/** 断言用 authData 上限：rpIdHash(32) + flags(1) + signCount(4)，留足余量 */
+#define GA_AUTH_DATA_MAX 64
+
+/** 签名输入上限：authData 接上 clientDataHash */
+#define GA_SIGN_INPUT_MAX (GA_AUTH_DATA_MAX + CTAP2_SHA256_LEN)
+
+/**
+ * @brief GetAssertion 请求的解析结果
+ * @details 与 mc_params_t 同样是"指针指向原缓冲区"，不做拷贝——请求缓冲区在
+ *          整个命令处理期间都有效。
+ */
+typedef struct {
+    const uint8_t *client_data_hash;
+    size_t         client_data_hash_len;
+    const uint8_t *rp_id;
+    size_t         rp_id_len;
+
+    bool           has_client_data_hash;
+    bool           has_rp_id;
+
+    size_t         allow_off;             /**< allowList 在请求体中的偏移 */
+    bool           has_allow;
+
+    bool           up_false;              /**< options.up 被显式置为 false */
+    bool           uv_requested;          /**< options.uv == true */
+    bool           pin_present;           /**< 出现了 pinAuth */
+    bool           pin_protocol_present;  /**< 出现了 pinProtocol */
+} ga_params_t;
+
+/**
+ * @brief 解析 GetAssertion 的 options 映射
+ *
+ * @details
+ * 传入参数：
+ *   - d: [in] 解码器，位置在 options 的值上
+ *   - p: [out] 解析结果
+ * 做哪些处理：只关心 up 与 uv。rk 在本实现里没有意义（它表示"想用可发现
+ *            凭据"，而设备的可发现凭据数量恒为 0），按未知键跳过。
+ *            未知选项的值不一定是布尔，故先按类型分流再决定是否记录。
+ * 返回哪些值：
+ *   - CTAP2_OK: 解析成功
+ *   - CTAP2_ERR_CBOR_UNEXPECTED_TYPE / CTAP2_ERR_INVALID_CBOR: 结构非法
+ */
+static uint8_t ga_parse_options(cbor_dec_t *d, ga_params_t *p) {
+    size_t n;
+    if (cbor_peek(d) != CBOR_T_MAP) return CTAP2_ERR_CBOR_UNEXPECTED_TYPE;
+    if (!cbor_read_map(d, &n))      return CTAP2_ERR_INVALID_CBOR;
+
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t *k; size_t klen;
+        if (cbor_peek(d) != CBOR_T_TSTR) return CTAP2_ERR_CBOR_UNEXPECTED_TYPE;
+        if (!cbor_read_tstr(d, &k, &klen)) return CTAP2_ERR_INVALID_CBOR;
+
+        if (cbor_peek(d) != CBOR_T_BOOL) {
+            if (!cbor_skip(d)) return CTAP2_ERR_INVALID_CBOR;
+            continue;
+        }
+
+        bool v = false;
+        if (!cbor_read_bool(d, &v)) return CTAP2_ERR_INVALID_CBOR;
+
+        if (tstr_eq(k, klen, "up")) {
+            p->up_false = !v;
+        } else if (tstr_eq(k, klen, "uv")) {
+            p->uv_requested = v;
+        }
+    }
+    return CTAP2_OK;
+}
+
+/**
+ * @brief 解析 GetAssertion 的完整请求
+ *
+ * @details
+ * 传入参数：
+ *   - body / body_len: [in] 命令字节之后的 CBOR 请求体
+ *   - p: [out] 解析结果
+ * 做哪些处理：顺序读取顶层映射的每个键值对。allowList 只记下偏移不做解析，
+ *            因为它需要等到 rpIdHash 算出来之后才能判定其中哪一条属于本设备。
+ * 返回哪些值：
+ *   - CTAP2_OK: 解析成功
+ *   - CTAP2_ERR_INVALID_CBOR / CTAP2_ERR_CBOR_UNEXPECTED_TYPE: 结构或类型不符
+ */
+static uint8_t ga_parse(const uint8_t *body, size_t body_len, ga_params_t *p) {
+    memset(p, 0, sizeof(*p));
+
+    cbor_dec_t d;
+    cbor_dec_init(&d, body, body_len);
+
+    size_t n;
+    if (cbor_peek(&d) != CBOR_T_MAP) return CTAP2_ERR_INVALID_CBOR;
+    if (!cbor_read_map(&d, &n))      return CTAP2_ERR_INVALID_CBOR;
+
+    for (size_t i = 0; i < n; i++) {
+        uint64_t key;
+        if (cbor_peek(&d) != CBOR_T_UINT) return CTAP2_ERR_INVALID_CBOR;
+        if (!cbor_read_uint(&d, &key))    return CTAP2_ERR_INVALID_CBOR;
+
+        switch (key) {
+            case 0x01:  /* rpId */
+                if (cbor_peek(&d) != CBOR_T_TSTR) return CTAP2_ERR_CBOR_UNEXPECTED_TYPE;
+                if (!cbor_read_tstr(&d, &p->rp_id, &p->rp_id_len)) {
+                    return CTAP2_ERR_INVALID_CBOR;
+                }
+                p->has_rp_id = true;
+                break;
+
+            case 0x02:  /* clientDataHash */
+                if (cbor_peek(&d) != CBOR_T_BSTR) return CTAP2_ERR_CBOR_UNEXPECTED_TYPE;
+                if (!cbor_read_bstr(&d, &p->client_data_hash, &p->client_data_hash_len)) {
+                    return CTAP2_ERR_INVALID_CBOR;
+                }
+                p->has_client_data_hash = true;
+                break;
+
+            case 0x03:  /* allowList：记偏移，稍后单独挑选 */
+                p->allow_off = d.pos;
+                p->has_allow = true;
+                if (!cbor_skip(&d)) return CTAP2_ERR_INVALID_CBOR;
+                break;
+
+            case 0x04:  /* extensions：不支持任何扩展，按规范忽略 */
+                if (!cbor_skip(&d)) return CTAP2_ERR_INVALID_CBOR;
+                break;
+
+            case 0x05: {
+                uint8_t st = ga_parse_options(&d, p);
+                if (st != CTAP2_OK) return st;
+                break;
+            }
+
+            case 0x06:  /* pinAuth */
+                p->pin_present = true;
+                if (!cbor_skip(&d)) return CTAP2_ERR_INVALID_CBOR;
+                break;
+
+            case 0x07:  /* pinProtocol */
+                p->pin_protocol_present = true;
+                if (!cbor_skip(&d)) return CTAP2_ERR_INVALID_CBOR;
+                break;
+
+            default:
+                if (!cbor_skip(&d)) return CTAP2_ERR_INVALID_CBOR;
+                break;
+        }
+    }
+
+    if (!cbor_dec_done(&d)) return CTAP2_ERR_INVALID_CBOR;
+    return CTAP2_OK;
+}
+
+/**
+ * @brief 从 allowList 中挑出一条属于本设备的凭据
+ *
+ * @details
+ * 传入参数：
+ *   - body / body_len: [in] 请求体
+ *   - p: [in] 解析结果（用其 allow_off / has_allow）
+ *   - mkek: [in] 主密钥
+ *   - rp_hash: [in] 本次请求 rpId 的 SHA-256
+ *   - out_cid / out_cid_len: [out] 选中凭据的 ID（指向原缓冲区，不做拷贝）
+ *   - out_priv: [out] 该凭据的私钥标量
+ * 做哪些处理：按顺序逐个取出描述符的 id 字段并尝试解封。
+ *            - 解封失败：该凭据不是本设备签发的（绝大多数情况），跳过；
+ *            - 解封成功但 rpIdHash 不符：是别的 rp 的凭据，跳过——这条检查
+ *              正是把 rpIdHash 封进凭据 ID 的意义所在，它挡住了"把 A 站的
+ *              凭据 ID 拿到 B 站去用"这种挪用；
+ *            - 解封成功且 rpIdHash 相符：即选中，返回第一个命中项。
+ *            取第一个而不是最后一个，是为了让同一次请求的选结果可复现。
+ *
+ *            allowList 缺失或为空都返回 NO_CREDENTIALS：这两种情况在规范里
+ *            都表示"用本设备上该 rp 的任意可发现凭据"，而本实现不做常驻凭据
+ *            （GetInfo 里 rk=false），设备上根本不存在可枚举的凭据。这里如实
+ *            回答"没有"，而不是随便挑一条。
+ * 返回哪些值：
+ *   - CTAP2_OK: 选中，out_* 有效
+ *   - CTAP2_ERR_NO_CREDENTIALS: 没有属于本设备且匹配该 rp 的凭据
+ *   - 其余: 结构非法
+ */
+static uint8_t ga_select_credential(const uint8_t *body, size_t body_len,
+                                    const ga_params_t *p,
+                                    const uint8_t mkek[CTAP2_MKEK_LEN],
+                                    const uint8_t rp_hash[CTAP2_SHA256_LEN],
+                                    const uint8_t **out_cid, size_t *out_cid_len,
+                                    uint8_t out_priv[CTAP2_P256_SCALAR_LEN]) {
+    if (!p->has_allow) {
+        return CTAP2_ERR_NO_CREDENTIALS;
+    }
+
+    cbor_dec_t d;
+    cbor_dec_init(&d, body + p->allow_off, body_len - p->allow_off);
+
+    size_t n;
+    if (cbor_peek(&d) != CBOR_T_ARRAY) return CTAP2_ERR_CBOR_UNEXPECTED_TYPE;
+    if (!cbor_read_array(&d, &n))      return CTAP2_ERR_INVALID_CBOR;
+
+    for (size_t i = 0; i < n; i++) {
+        size_t m;
+        if (cbor_peek(&d) != CBOR_T_MAP) return CTAP2_ERR_CBOR_UNEXPECTED_TYPE;
+        if (!cbor_read_map(&d, &m))      return CTAP2_ERR_INVALID_CBOR;
+
+        for (size_t j = 0; j < m; j++) {
+            const uint8_t *k; size_t klen;
+            if (cbor_peek(&d) != CBOR_T_TSTR) return CTAP2_ERR_CBOR_UNEXPECTED_TYPE;
+            if (!cbor_read_tstr(&d, &k, &klen)) return CTAP2_ERR_INVALID_CBOR;
+
+            if (tstr_eq(k, klen, "id")) {
+                const uint8_t *cid; size_t clen;
+                if (cbor_peek(&d) != CBOR_T_BSTR) return CTAP2_ERR_CBOR_UNEXPECTED_TYPE;
+                if (!cbor_read_bstr(&d, &cid, &clen)) return CTAP2_ERR_INVALID_CBOR;
+
+                uint8_t priv[CTAP2_P256_SCALAR_LEN];
+                uint8_t rp_of_cred[CTAP2_SHA256_LEN];
+
+                if (ctap2_cred_id_open(mkek, cid, clen, priv, rp_of_cred)) {
+                    if (memcmp(rp_of_cred, rp_hash, CTAP2_SHA256_LEN) == 0) {
+                        memcpy(out_priv, priv, CTAP2_P256_SCALAR_LEN);
+                        *out_cid     = cid;
+                        *out_cid_len = clen;
+                        memset(priv, 0, sizeof(priv));
+                        return CTAP2_OK;
+                    }
+                    ESP_LOGW(TAG, "allowList 中有本设备签发但属于其它 rp 的凭据，跳过");
+                }
+                memset(priv, 0, sizeof(priv));
+            } else {
+                /* type / transports */
+                if (!cbor_skip(&d)) return CTAP2_ERR_INVALID_CBOR;
+            }
+        }
+    }
+
+    return CTAP2_ERR_NO_CREDENTIALS;
+}
+
+/**
+ * @brief 组装断言用的 authData
+ *
+ * @details
+ * 传入参数：
+ *   - rp_hash: [in] rpId 的 SHA-256
+ *   - out / cap: [out] 输出缓冲区及其容量
+ *   - out_len: [out] 实际长度
+ * 做哪些处理：按 CTAP2 规定依次写入 rpIdHash(32) || flags(1) || signCount(4, 大端)。
+ *   flags 取 0x01，即只置 UP 位。与 MakeCredential 的差别在于断言不带凭据数据，
+ *   故 AT 位必须为 0、后面也不跟 aaguid 与 COSE 公钥——公钥平台早就在注册时存下了。
+ *   signCount 同样恒为 0，原因见 ctap2_credential.h 的说明。
+ * 返回哪些值：
+ *   - CTAP2_OK: 成功
+ *   - CTAP2_ERR_PROCESSING: 缓冲区不足
+ */
+static uint8_t ga_build_auth_data(const uint8_t rp_hash[CTAP2_SHA256_LEN],
+                                  uint8_t *out, size_t cap, size_t *out_len) {
+    if (cap < CTAP2_SHA256_LEN + 1 + 4) {
+        return CTAP2_ERR_PROCESSING;
+    }
+
+    size_t n = 0;
+    memcpy(out + n, rp_hash, CTAP2_SHA256_LEN); n += CTAP2_SHA256_LEN;
+
+    out[n++] = 0x01;                            /* UP */
+    out[n++] = 0x00;                            /* signCount = 0，大端 */
+    out[n++] = 0x00;
+    out[n++] = 0x00;
+    out[n++] = 0x00;
+
+    *out_len = n;
+    return CTAP2_OK;
+}
+
+/**
+ * @brief 处理 authenticatorGetAssertion
+ *
+ * @details
+ * 传入参数：
+ *   - body / body_len: [in] 命令字节之后的 CBOR 请求体
+ *   - resp / cap: [out] 输出缓冲区及其容量
+ *   - out_len: [out] 净荷长度
+ * 做哪些处理：
+ *   1. 解析请求并校验必需字段与取值范围
+ *   2. 校验 PIN 相关字段与选项
+ *   3. 载入主密钥，计算 rpIdHash
+ *   4. 在 allowList 中挑选属于本设备且属于该 rp 的凭据（顺便解出私钥）
+ *   5. 请求用户到场确认（按键），超时或拒绝即中止
+ *   6. 组装 authData，对 SHA-256(authData || clientDataHash) 做 ECDSA 签名
+ *   7. 输出 credential / authData / signature 三项
+ *
+ * 两处刻意的取舍：
+ *   - options.up 显式置为 false 时返回 CTAP2_ERR_INVALID_OPTION 而不是照办。
+ *     规范允许认证器不做用户到场测试，但"不按一下就能拿到签名"意味着平台上
+ *     任何一个网页都能静默调用本设备。本实现从不放弃用户到场，因此选择拒绝，
+ *     让平台改用 up=true 重试，而不是悄悄降级。与本文件其它地方的原则一致：
+ *     宁可返回错误，也不退化成更弱的安全语义。
+ *   - 响应里不带 user 与 numberOfCredentials。前者是因为无状态设计根本不存
+ *     用户信息（非可发现凭据场景下平台本来就自己知道用户是谁），后者只对
+ *     可发现凭据有意义。两者都是可选字段。
+ * 返回哪些值：
+ *   - CTAP2_OK: 成功
+ *   - CTAP2_ERR_MISSING_PARAMETER: 缺少 rpId / clientDataHash，或有 pinProtocol 无 pinAuth
+ *   - CTAP1_ERR_INVALID_PARAMETER: 字段取值超出允许范围
+ *   - CTAP2_ERR_UNSUPPORTED_OPTION: 请求带 pinAuth，但本实现未声明 clientPin
+ *   - CTAP2_ERR_INVALID_OPTION: 请求 uv=true 或 up=false
+ *   - CTAP2_ERR_NO_CREDENTIALS: allowList 中没有本设备为该 rp 签发的凭据
+ *   - CTAP2_ERR_OPERATION_DENIED: 用户拒绝，或未注入到场回调
+ *   - CTAP2_ERR_USER_ACTION_TIMEOUT: 等待用户到场超时
+ *   - CTAP2_ERR_PROCESSING: 主密钥不可用、签名失败或编码失败
+ */
+static uint8_t ctap2_cmd_get_assertion(const uint8_t *body, size_t body_len,
+                                       uint8_t *resp, size_t cap, size_t *out_len) {
+    ga_params_t p;
+    uint8_t     mkek[CTAP2_MKEK_LEN];
+    uint8_t     priv[CTAP2_P256_SCALAR_LEN];
+    uint8_t     rp_hash[CTAP2_SHA256_LEN];
+    uint8_t     auth_data[GA_AUTH_DATA_MAX];
+    uint8_t     to_sign[GA_SIGN_INPUT_MAX];
+    uint8_t     digest[CTAP2_SHA256_LEN];
+    uint8_t     sig[CTAP2_P256_SIG_LEN];
+
+    const uint8_t *cid     = NULL;
+    size_t         cid_len = 0;
+
+    memset(mkek, 0, sizeof(mkek));
+    memset(priv, 0, sizeof(priv));
+    memset(sig, 0, sizeof(sig));
+
+    /* ---- 1. 解析与必需字段 ---- */
+    uint8_t st = ga_parse(body, body_len, &p);
+    if (st != CTAP2_OK) {
+        return st;
+    }
+
+    if (!p.has_rp_id || !p.has_client_data_hash) {
+        ESP_LOGW(TAG, "缺少必需参数 (rp=%d cdh=%d)", p.has_rp_id, p.has_client_data_hash);
+        return CTAP2_ERR_MISSING_PARAMETER;
+    }
+    if (p.client_data_hash_len != CTAP2_SHA256_LEN) {
+        ESP_LOGW(TAG, "clientDataHash 长度应为 32，实际 %zu", p.client_data_hash_len);
+        return CTAP1_ERR_INVALID_PARAMETER;
+    }
+    if (p.rp_id_len == 0 || p.rp_id_len > GA_RP_ID_MAX) {
+        ESP_LOGW(TAG, "rpId 长度非法: %zu", p.rp_id_len);
+        return CTAP1_ERR_INVALID_PARAMETER;
+    }
+
+    /* ---- 2. PIN 与选项 ---- */
+    if (p.pin_present) {
+        ESP_LOGW(TAG, "请求带 pinAuth，但本实现未声明 clientPin");
+        return CTAP2_ERR_UNSUPPORTED_OPTION;
+    }
+    if (p.pin_protocol_present) {
+        ESP_LOGW(TAG, "请求带 pinProtocol 却无 pinAuth");
+        return CTAP2_ERR_MISSING_PARAMETER;
+    }
+    if (p.uv_requested) {
+        ESP_LOGW(TAG, "平台请求用户验证(uv)，本实现不支持");
+        return CTAP2_ERR_INVALID_OPTION;
+    }
+    if (p.up_false) {
+        ESP_LOGW(TAG, "平台请求不做用户到场(up=false)，本实现拒绝降级");
+        return CTAP2_ERR_INVALID_OPTION;
+    }
+
+    /* ---- 3. 主密钥与 rpIdHash ---- */
+    if (!s_mkek_load_fn || !s_mkek_load_fn(mkek)) {
+        ESP_LOGE(TAG, "主密钥不可用：集成方是否已注入载入回调并完成首次供给？");
+        return CTAP2_ERR_PROCESSING;
+    }
+
+    if (!ctap2_sha256(p.rp_id, p.rp_id_len, rp_hash)) {
+        memset(mkek, 0, sizeof(mkek));
+        return CTAP2_ERR_PROCESSING;
+    }
+
+    /* ---- 4. 挑选凭据（同时解出私钥）---- */
+    st = ga_select_credential(body, body_len, &p, mkek, rp_hash,
+                              &cid, &cid_len, priv);
+    memset(mkek, 0, sizeof(mkek));
+    if (st != CTAP2_OK) {
+        memset(priv, 0, sizeof(priv));
+        /* 只对"确实没有"这一种情况打这条日志：结构非法的返回码另有含义，
+           混在同一句话里会让人以为请求格式没问题。 */
+        if (st == CTAP2_ERR_NO_CREDENTIALS) {
+            ESP_LOGW(TAG, "无可匹配凭据（allowList 中无本设备为该 rp 签发的凭据）");
+        }
+        return st;
+    }
+
+    /* ---- 5. 用户到场 ---- */
+    /* 与 MakeCredential 同理：回调缺失必须拒绝而不是放行 */
+    if (!s_up_fn) {
+        memset(priv, 0, sizeof(priv));
+        ESP_LOGE(TAG, "未注入用户到场回调，拒绝签名");
+        return CTAP2_ERR_OPERATION_DENIED;
+    }
+
+    ESP_LOGI(TAG, "等待用户确认（BOOT 键），最长 %d ms", CTAP2_UP_TIMEOUT_MS);
+    st = up_result_to_status(s_up_fn(CTAP2_UP_TIMEOUT_MS));
+    if (st != CTAP2_OK) {
+        memset(priv, 0, sizeof(priv));
+        ESP_LOGW(TAG, "用户未确认，状态码 0x%02X", st);
+        return st;
+    }
+
+    /* ---- 6. authData 与签名 ---- */
+    size_t ad_len = 0;
+    st = ga_build_auth_data(rp_hash, auth_data, sizeof(auth_data), &ad_len);
+    if (st != CTAP2_OK) {
+        memset(priv, 0, sizeof(priv));
+        return st;
+    }
+
+    memcpy(to_sign, auth_data, ad_len);
+    memcpy(to_sign + ad_len, p.client_data_hash, CTAP2_SHA256_LEN);
+
+    bool ok = ctap2_sha256(to_sign, ad_len + CTAP2_SHA256_LEN, digest);
+    memset(to_sign, 0, ad_len + CTAP2_SHA256_LEN);
+    if (!ok) {
+        memset(priv, 0, sizeof(priv));
+        return CTAP2_ERR_PROCESSING;
+    }
+
+    bool signed_ok = ctap2_p256_sign(priv, digest, sig);
+
+    /* 私钥的明文到此为止，后续路径不再需要 */
+    memset(priv, 0, sizeof(priv));
+    memset(digest, 0, sizeof(digest));
+
+    if (!signed_ok) {
+        ESP_LOGE(TAG, "ECDSA 签名失败");
+        return CTAP2_ERR_PROCESSING;
+    }
+
+    /* ---- 7. 响应 ---- */
+    cbor_enc_t e;
+    cbor_enc_init(&e, resp, cap);
+    cbor_enc_map_begin(&e);
+
+    cbor_enc_uint(&e, 0x01);                            /* credential */
+    cbor_enc_map_begin(&e);
+    /* 规范序按"编码后字节序"排：'id'(3 字节) 在 'type'(5 字节) 之前 */
+    cbor_enc_tstr(&e, "id");   cbor_enc_bstr(&e, cid, cid_len);
+    cbor_enc_tstr(&e, "type"); cbor_enc_tstr(&e, "public-key");
+    cbor_enc_map_end(&e);
+
+    cbor_enc_uint(&e, 0x02); cbor_enc_bstr(&e, auth_data, ad_len);
+    cbor_enc_uint(&e, 0x03); cbor_enc_bstr(&e, sig, sizeof(sig));
+
+    cbor_enc_map_end(&e);
+
+    if (!cbor_enc_ok(&e)) {
+        ESP_LOGE(TAG, "组装 GetAssertion 响应失败（缓冲区 %zu 字节）", cap);
+        return CTAP2_ERR_PROCESSING;
+    }
+
+    *out_len = cbor_enc_len(&e);
+    ESP_LOGI(TAG, "已生成断言：rp='%.*s' 凭据 %zu 字节 签名 %d 字节",
+             (int)p.rp_id_len, (const char *)p.rp_id, cid_len, (int)sizeof(sig));
+    return CTAP2_OK;
+}
+
+/* ========================================================================= */
 /*                                命令分发                                   */
 /* ========================================================================= */
 
@@ -753,8 +1220,10 @@ uint8_t ctap2_process(const uint8_t *req, size_t req_len,
             return ctap2_cmd_make_credential(body, body_len, resp, resp_cap, resp_len);
 
         case CTAP2_CMD_GET_ASSERTION:
-            /* 尚未实现：见后续提交 */
-            return CTAP1_ERR_INVALID_COMMAND;
+            if (body_len == 0) {
+                return CTAP1_ERR_INVALID_LENGTH;
+            }
+            return ctap2_cmd_get_assertion(body, body_len, resp, resp_cap, resp_len);
 
         case CTAP2_CMD_CLIENT_PIN:
         case CTAP2_CMD_RESET:
