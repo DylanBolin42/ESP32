@@ -35,10 +35,6 @@ void ctap2_set_master_key_loader(ctap2_mkek_load_fn fn) {
     s_mkek_load_fn = fn;
 }
 
-bool ctap2_provision_master_key(uint8_t out[CTAP2_MASTER_KEY_LEN]) {
-    return ctap2_random_bytes(out, CTAP2_MASTER_KEY_LEN);
-}
-
 bool ctap2_init(void) {
     return ctap2_crypto_init();
 }

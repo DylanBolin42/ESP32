@@ -74,9 +74,8 @@ typedef ctap2_up_result_t (*ctap2_user_presence_fn)(uint32_t timeout_ms);
  * 做哪些处理：由集成方从自己的持久化介质中读出主密钥。
  * 返回哪些值：
  *   - true: 成功读出 32 字节
- *   - false: 尚未写入过主密钥（首次启动），或读取失败。
- *            返回 false 时上层会以 CTAP2_ERR_PROCESSING 拒绝请求，
- *            集成方应先用 ctap2_provision_master_key() 生成并持久化。
+ *   - false: 主密钥不可用（设备未完成预置，或读取失败）。
+ *            返回 false 时上层会以 CTAP2_ERR_PROCESSING 拒绝请求。
  */
 typedef bool (*ctap2_mkek_load_fn)(uint8_t out[CTAP2_MASTER_KEY_LEN]);
 
@@ -134,21 +133,6 @@ typedef bool (*ctap2_hid_write_fn)(const uint8_t *report, uint32_t timeout_ms);
  * 做哪些处理：记录回调指针。未注入时 CTAPHID 层会拒绝启动而不是空转。
  */
 void ctap2_set_hid_writer(ctap2_hid_write_fn fn);
-
-/**
- * @brief 生成一枚新的设备主密钥
- *
- * @details
- * 传入参数：
- *   - out: [out] 32 字节输出缓冲
- * 做哪些处理：从组件的 DRBG 取 32 字节随机数。**生成后必须由集成方持久化**，
- *            本函数不落盘。之所以由组件提供而不让集成方自己调 esp_fill_random，
- *            是为了让设备上的所有密钥材料同源，便于审计"随机数从哪来"。
- * 返回哪些值：
- *   - true: 成功
- *   - false: 密码学子系统尚未初始化
- */
-bool ctap2_provision_master_key(uint8_t out[CTAP2_MASTER_KEY_LEN]);
 
 #ifdef __cplusplus
 }
