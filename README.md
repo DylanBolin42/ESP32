@@ -83,6 +83,20 @@ firmware/
 
 ---
 
+## 设备主密钥（MKEK）
+
+主密钥不落盘，由 eFuse 中一枚读保护的密钥块派生：
+
+```
+MKEK = HMAC-SHA256(eFuse BLOCK_KEY5, "ctap2-mkek-v1")
+```
+
+**未完成预置的设备会拒绝签发凭据与签名**（`GetInfo` 仍会应答，便于诊断）。
+预置仪式与验收流程见 [`docs/mkek-provisioning.md`](docs/mkek-provisioning.md)，
+设计依据见 [`docs/superpowers/specs/2026-10-03-mkek-hardening-design.md`](docs/superpowers/specs/2026-10-03-mkek-hardening-design.md)。
+
+---
+
 ## 4. 开发与注释规范
 
 所有导出 C 函数及 C++ 方法均严格包含规范的简体中文 Doxygen 注释：
