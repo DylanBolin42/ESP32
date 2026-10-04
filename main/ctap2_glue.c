@@ -155,8 +155,12 @@ static bool glue_mkek_load(uint8_t out[CTAP2_MASTER_KEY_LEN]) {
 static void glue_mkek_erase_legacy(void) {
     nvs_handle_t h;
     esp_err_t err = nvs_open(CTAP2_NVS_NAMESPACE, NVS_READWRITE, &h);
-    if (err != ESP_OK) {
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
         ESP_LOGD(TAG, "NVS 命名空间尚未建立，无历史明文密钥可清除");
+        return;
+    } else if (err != ESP_OK) {
+        ESP_LOGE(TAG, "无法打开 NVS 命名空间以清除历史明文主密钥: %s —— flash 中可能仍留有明文主密钥",
+                 esp_err_to_name(err));
         return;
     }
 

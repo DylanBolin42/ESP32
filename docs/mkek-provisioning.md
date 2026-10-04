@@ -29,7 +29,10 @@ ESPEFUSE="$IDF_PATH/components/esptool_py/esptool/espefuse.py"
 PORT=/dev/ttyACM0
 ```
 
-先确认固件已经**在未烧 eFuse 的状态下刷过并验证过拒绝行为**（见实现计划任务 3 第 8 步）。
+先确认固件已经**在未烧 eFuse 的状态下刷过并验证过拒绝行为**：把当前固件刷到未烧
+eFuse 的板子上，确认启动日志出现"eFuse 密钥块为空 → 认证器不可用"与
+"MakeCredential / GetAssertion 一律拒绝"，且 `GetInfo` 仍能应答（串口模式直接看
+`idf.py monitor` 日志，HID 模式用 `ctaphid_client.py --log` 或 `tools/read-ctaplog.sh` 取日志）。
 顺序不能颠倒：先证明它会拒绝，再烧。烧完就再也回不到"未预置"状态了。
 
 ## 3. 仪式
@@ -159,7 +162,8 @@ cd components/mkek/host_test && ./run.sh
 
 ### 4.4 确认 flash 中无明文密钥
 
-见实现计划任务 3 第 9 步。该步骤在本仪式完成后应再跑一次。
+用 `esptool read_flash` 读出 nvs 分区、再用 `nvs_tool.py` 列出键，确认 `ctap2`
+命名空间下没有 `mkek` 条目（偏移量先用 `idf.py partition-table` 确认）。本仪式完成后应再跑一次。
 
 ## 5. 残余风险（必读）
 

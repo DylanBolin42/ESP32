@@ -25,7 +25,7 @@ static bool s_wdt_registered = false;
 extern "C" esp_err_t apps_register_all(void);
 /* 开发期串口 CTAP2 调试通道，实现在 ctap2_serial_debug.c */
 extern "C" void ctap2_serial_debug_start(void);
-/* CTAP2 与本板环境的接线（按键到场 + NVS 主密钥），实现在 ctap2_glue.c */
+/* CTAP2 与本板环境的接线（按键到场 + eFuse 派生主密钥），实现在 ctap2_glue.c */
 extern "C" esp_err_t ctap2_glue_init(void);
 /* USB HID / CTAPHID 传输的启动（含 TinyUSB 安装），实现在 ctap2_usb_glue.c */
 extern "C" esp_err_t ctap2_usb_start(void);
@@ -128,9 +128,9 @@ extern "C" void app_main(void) {
     // 执行 Phase 6 App 调度与画布生命周期轮转测试
     run_phase6_app_rotation_test();
 
-    // 把 CTAP2 接到本板环境：注入 BOOT 键到场确认与 NVS 主密钥存储，
-    // 首次启动时供给主密钥。必须先于串口调试通道，否则第一条 MakeCredential
-    // 会因为主密钥未就绪而被拒。
+    // 把 CTAP2 接到本板环境：注入 BOOT 键到场确认，主密钥由 eFuse 派生
+    // （预置是单独的仪式，见 docs/mkek-provisioning.md）。必须先于串口调试通道，
+    // 否则第一条 MakeCredential 会因为主密钥未就绪而被拒。
     if (ctap2_glue_init() != ESP_OK) {
         ESP_LOGE(TAG, "CTAP2 接线失败——认证器将拒绝签发凭据");
     }

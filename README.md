@@ -83,7 +83,7 @@ firmware/
 
 ---
 
-## 设备主密钥（MKEK）
+## 4. 设备主密钥（MKEK）
 
 主密钥不落盘，由 eFuse 中一枚读保护的密钥块派生：
 
@@ -97,7 +97,7 @@ MKEK = HMAC-SHA256(eFuse BLOCK_KEY5, "ctap2-mkek-v1")
 
 ---
 
-## 4. 开发与注释规范
+## 5. 开发与注释规范
 
 所有导出 C 函数及 C++ 方法均严格包含规范的简体中文 Doxygen 注释：
 
@@ -117,7 +117,7 @@ MKEK = HMAC-SHA256(eFuse BLOCK_KEY5, "ctap2-mkek-v1")
 
 ---
 
-## 5. UI 框架设计与 LVGL 隔离规范 (Phase 4)
+## 6. UI 框架设计与 LVGL 隔离规范 (Phase 4)
 
 ### UI 访问规则
 * **业务 App 严禁** 直接 `#include "lvgl.h"` 或调用任何 `lv_*` 原生函数。
