@@ -162,8 +162,13 @@ static void glue_mkek_erase_legacy(void) {
 
     err = nvs_erase_key(h, CTAP2_NVS_KEY_MKEK);
     if (err == ESP_OK) {
-        nvs_commit(h);
-        ESP_LOGW(TAG, "已清除 NVS 中的历史明文主密钥");
+        err = nvs_commit(h);
+        if (err == ESP_OK) {
+            ESP_LOGW(TAG, "已清除 NVS 中的历史明文主密钥");
+        } else {
+            ESP_LOGE(TAG, "清除历史明文主密钥失败: %s —— flash 中可能仍留有明文主密钥",
+                     esp_err_to_name(err));
+        }
     } else if (err == ESP_ERR_NVS_NOT_FOUND) {
         /* 本设备本来就没有明文密钥（新设备，或此前已清除过）。 */
     } else {
