@@ -73,12 +73,14 @@ firmware/
     ├── board/                      # [C/C++] BSP 板级硬件、I2C 总线初始化与低功耗控制
     │   └── include/board_config.h  # 板级全局硬件引脚映射配置
     ├── drivers/                    # [C] 芯片底层驱动 (axp2101, pcf85063, es8311, amoled_sh8601)
-    ├── hal/                        # [C] 统一外设 HAL 接口与 Driver 对接缝合
+    ├── hal_layer/                  # [C] 统一外设 HAL 接口与 Driver 对接缝合
+    ├── ctap2/                      # [C] FIDO2/CTAP2.1 协议核心、CBOR 编解码、CTAPHID 传输
+    ├── mkek/                       # [C] 设备主密钥：纯策略层 + eFuse/HMAC 后端层
     ├── event_bus/                  # [C/C++] 全局统一事件发布/订阅中心 (Pub/Sub)
     ├── services/                   # [C++] 业务服务层 (SecurityService, UIService, NotificationService 等)
     ├── app_framework/              # [C++] App 纯虚基类与 AppManager 生命周期调度器
     ├── apps/                       # [C++] 独立业务 App (ClockApp, AIClientApp, LinuxMonitorApp)
-    └── third_party/                # [预留] 第三方开源库隔离区 (pico_fido, lvgl, tinyusb, littlefs)
+    └── third_party/                # 第三方库隔离区（当前只有本项目自己的 adapter 与桩，见该目录 README）
 ```
 
 ---
