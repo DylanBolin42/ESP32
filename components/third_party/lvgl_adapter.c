@@ -7,7 +7,7 @@
  */
 
 #include "lvgl_adapter.h"
-#include "hal/display_hal.h"
+#include "hal_layer/display_hal.h"
 #include "board_config.h"
 #include "esp_log.h"
 

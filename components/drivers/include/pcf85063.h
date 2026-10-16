@@ -6,12 +6,28 @@
 #ifndef PCF85063_H
 #define PCF85063_H
 
-#include "hal/rtc_hal.h"
+#include <stdint.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/**
+ * @brief RTC 日期时间结构体
+ *
+ * @details
+ * 本类型定义在驱动层而非 HAL 层。分层约束为 HAL → Driver（HAL 在上、驱动在下），
+ * 驱动不得反向包含 hal_layer 的头文件。HAL 侧通过 rtc_hal.h 间接获得本类型。
+ */
+typedef struct {
+    uint16_t year;   /**< 年份 (如 2026) */
+    uint8_t month;   /**< 月份 (1 - 12) */
+    uint8_t day;     /**< 日 (1 - 31) */
+    uint8_t hour;    /**< 时 (0 - 23) */
+    uint8_t minute;  /**< 分 (0 - 59) */
+    uint8_t second;  /**< 秒 (0 - 59) */
+} rtc_time_t;
 
 /**
  * @brief 初始化 PCF85063 RTC 芯片驱动

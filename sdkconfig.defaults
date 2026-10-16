@@ -1,0 +1,39 @@
+# 本仓库此前没有 sdkconfig.defaults（见 CLAUDE.md 的"已知缺口"）。
+# sdkconfig 自身被 .gitignore 忽略，是生成物；这份文件才是可复现的配置来源。
+# 修改后需要删除 sdkconfig 再重新构建才会生效（或直接改 sdkconfig）。
+
+# ---- 主控制台：USB-Serial-JTAG ----
+#
+# 板上 USB-C 直连 ESP32-S3 的原生 USB 外设（GPIO19/20）。开发期把它作为主控制台。
+#
+# 为什么必须指定"主"控制台：ESP-IDF 的第二控制台是**只输出的**，只有主控制台带
+# stdin。此前配置里 UART0 是主、USB 是第二，于是串口调试通道的 fgets(stdin) 实际
+# 读的是 UART0（GPIO43/44，板上只引出到测试点，没接线），而 USB 的 OUT 端点无人
+# 读取、持续 NAK，上位机一写就阻塞超时。表现为"日志能出来、命令进不去"。
+#
+# 定稿后 USB 口要交给 TinyUSB 做 CTAPHID，届时把这里改回 UART0 主控制台
+# （GPIO43/44 已引出到 TP5/TP6 与排针），作为切换后唯一的观测手段。
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+# CONFIG_ESP_CONSOLE_UART_DEFAULT is not set
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+
+# ---- 分区表：改用自定义的 ----
+#
+# IDF 默认的单应用分区表里没有位置放"日志镜像"和"崩溃转储"，而这两样恰恰是
+# USB 起不来时唯一还能看到现场的手段（见 partitions.csv 与 ctap2_logflash.h）。
+# nvs 偏移与默认表一致（0x9000），换表不会丢已供给的主密钥。
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# ---- 崩溃转储写进 flash ----
+#
+# panic 时把现场写进 coredump 分区，事后用 `idf.py coredump-info` 解出调用栈。
+# 不走 UART 的原因很直接：USB 口被 TinyUSB 占着的时候，我们既没有串口控制台，
+# 也没有 UART 适配器，写到哪里都看不见。
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+
+# ---- Flash 容量：板上是 16MB ----
+#
+# 原配置沿用 IDF 默认的 2MB，与硬件不符（esptool 实测 Detected flash size: 16MB）。
+# 后续存放主密钥/凭据的分区需要这块空间。
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y

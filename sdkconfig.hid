@@ -1,0 +1,48 @@
+# USB HID（CTAPHID）模式的配置覆盖，配合 sdkconfig.defaults 使用：
+#
+#   idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.hid" build
+#
+# 单独用 sdkconfig.defaults 构建得到的是串口模式（默认），那份配置是这套代码
+# 的"看得见"版本，也是本模式出问题时的退路。
+
+# ---- CTAP2 传输选择 ----
+CONFIG_CTAP2_TRANSPORT_USB_HID=y
+
+# ---- 控制台让出 USB ----
+#
+# ESP32-S3 只有一个 USB PHY：USB-Serial-JTAG 控制器与 USB-OTG 控制器互斥，
+# TinyUSB 要用后者，控制台就必须搬走。这里搬到 UART0（GPIO43/44，板上引到
+# 24pin 排针的 TXD/RXD）。
+#
+# 注意当前并没有接 UART 适配器，所以这段输出实际没人看。它在配置里留着不是为了
+# 留个念想，而是因为"控制台 = 无"会让 IDF 完全不初始化任何输出通道，连早期
+# 启动断言都没有落点。真正可用的观测手段是 CTAPHID 的厂商日志命令 0x40
+# （见 components/ctap2/include/ctap2/ctap2_logbuf.h）。
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_UART_NUM=0
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+# CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG is not set
+
+# ---- TinyUSB：只要一个 HID 接口 ----
+#
+# 不启用 CDC 等其它类：设备应当是一枚纯粹的 FIDO 认证器。多挂一个串口既没有
+# 用处，又会改变设备在主机的呈现形态，平白多一层排查变量。
+# （CDC 的默认值本来就是 n，这里不写 unset 行，免得将来改名后留下无效条目。）
+CONFIG_TINYUSB_HID_COUNT=1
+
+# ---- 主任务栈：加大 ----
+#
+# IDF 默认只有 3584 字节，而 USB 协议栈的安装路径（usb_new_phy → 描述符配置 →
+# tusb_init）整条都跑在 app_main 上，其中光是 esp_tinyusb 那句 11 个参数的
+# ESP_LOGI 就要占不少栈。这套组合在 3.5KB 上是否安全没有把握，直接给足。
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# ---- 把"卡死"变成"能取证的 panic" ----
+#
+# 板载 RTC 看门狗（bootloader WDT，9 秒）在应用卡死时只会把芯片复位，**不会**
+# 触发 panic handler，因此不留 coredump——上一轮排查就卡在这里：日志停在一行，
+# 复位原因只写着"看门狗"，没有任何调用栈。
+# 让任务看门狗先于它开火并 panic，就能得到完整的任务栈转储。
+# 应用侧会把主任务注册进 TWDT（见 main.cpp），于是"主任务卡住"不再无声。
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=5
