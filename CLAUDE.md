@@ -44,7 +44,7 @@ board_init() → event_bus_init() → hal_init_all() → services_init_all()
       ui_service_update(); AppManager::getInstance().update();
 ```
 
-`hal_init_all()` (`components/hal/hal.c`) and `services_init_all()` (`components/services/services.cpp`) are explicit ordered lists of `*_init()` calls.
+`hal_init_all()` (`components/hal_layer/hal.c`) and `services_init_all()` (`components/services/services.cpp`) are explicit ordered lists of `*_init()` calls.
 
 ## Registration points for common changes
 
@@ -52,16 +52,19 @@ Most "add a thing" tasks touch a specific list in addition to the new file:
 
 | Adding… | Must also edit |
 | :--- | :--- |
-| HAL peripheral | `components/hal/CMakeLists.txt` (`SRCS`) **and** `hal_init_all()` in `components/hal/hal.c` |
+| HAL peripheral | `components/hal_layer/CMakeLists.txt` (`SRCS`) **and** `hal_init_all()` in `components/hal_layer/hal.c` |
 | Service | new header in `components/services/include/services/`, add it to `services.h`, implement in `services.cpp`, call its `*_init()` from `services_init_all()` |
 | App | register the instance in `apps_register_all()` (`components/apps/apps.cpp`); header in `components/apps/include/` |
 | New system event | `#define` it in `components/event_bus/include/event_bus.h` (IDs are grouped by hex block: `0x00xx` system, `0x01xx` security, `0x02xx` notification, `0x03xx` network) |
 | GPIO / bus pin | `components/board/include/board_config.h` **only** — never hardcode pins elsewhere |
 | Vendored third-party lib | adapter in `components/third_party/`; never edit the vendored source itself |
+| Managed component (Component Manager) | `idf_component.yml` next to the component, **and** an explicit `REQUIRES` entry in its `CMakeLists.txt` so "who pulled this in" is visible without reading the manifest |
 
 ### Known gaps (headers exist, no implementation yet)
 
-`components/hal/include/hal/{wifi,usb,imu,storage}_hal.h` declare functions but have **no `.c` files**, are absent from `components/hal/CMakeLists.txt`, and are not called by `hal_init_all()`. Implementing WiFi/USB/IMU/storage means creating the source, wiring it into both the CMake list and `hal_init_all()`. `components/hal/hal.h` includes those headers, so they currently only compile as declarations.
+`components/hal_layer/include/hal_layer/{wifi,imu,storage}_hal.h` declare functions but have **no `.c` files**, are absent from `components/hal_layer/CMakeLists.txt`, and are not called by `hal_init_all()`. Implementing them means creating the source, wiring it into both the CMake list and `hal_init_all()`. `components/hal_layer/hal.h` includes those headers, so they currently only compile as declarations.
+
+`usb_hal` is the exception: it **is** implemented (`components/hal_layer/usb_hal.c`), but `usb_hal_init()` is called from the CTAP2 assembly point (`main/ctap2_usb_glue.c:84`), **not** from `hal_init_all()`. The upstream report callback has to be registered before init — the host may start sending reports the instant it enumerates.
 
 ## Event bus semantics
 

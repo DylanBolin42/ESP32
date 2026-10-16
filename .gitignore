@@ -16,3 +16,7 @@ dependencies.lock
 # Python
 __pycache__/
 *.pyc
+
+# 宿主测试的编译产物（每次跑 run.sh 都会重建，不入库）
+components/mkek/host_test/mkek_policy_test
+components/ctap2/host_test/cbor_host_test

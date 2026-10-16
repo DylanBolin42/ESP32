@@ -10,7 +10,8 @@ $$\text{App} \longrightarrow \text{Service} \longrightarrow \text{HAL} \longrigh
 
 * ❌ **禁止跨层调用**：`App` 严禁包含 `hal` 或 `driver` 的头文件，禁止直接操作 GPIO/I2C/SPI。
 * ❌ **禁止模块耦合直调**：模块间（如 Security 与 UI）必须通过 `event_bus` 发布/订阅消息，禁止直接 include 对方服务。
-* ❌ **禁止修改第三方 Submodule**：`components/third_party/` 目录下的外部库（如 `pico_fido`）必须保持原样，通过在 `services` 编写 Adapter 隔离。
+* ❌ **禁止修改第三方库源码**：外部库一旦接入（Git Submodule 放 `components/third_party/`，或经 ESP-IDF 组件管理器引入），其源码必须保持原样，只能在自己写的 adapter 里包一层。
+  注意：`components/third_party/` 目录**当前只有本项目自己写的 adapter 与桩，尚无外部库真正接入**，本规范是为将来准备的。
 
 ---
 
