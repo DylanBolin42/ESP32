@@ -6,7 +6,6 @@
  *          严禁在 App 层或 Service 层直接 #include "lvgl.h"。
  *
  * @note 通过 EventBus 订阅响应：
- *   - EVENT_SECURITY_CONFIRM  → 弹出安全确认 Modal 弹窗
  *   - EVENT_NOTIFICATION_POSTED → 弹出顶部 Toast 通知条
  */
 
@@ -41,7 +40,7 @@ typedef enum {
  * @details
  * 传入参数：无
  * 做哪些处理：调用 lvgl_adapter_init() 完成 LVGL 引擎与显示 HAL 的绑定；
- *             向 EventBus 订阅 EVENT_SECURITY_CONFIRM 与 EVENT_NOTIFICATION_POSTED 事件。
+ *             向 EventBus 订阅 EVENT_NOTIFICATION_POSTED 事件。
  * 返回哪些值：
  *   - ESP_OK: UIService 初始化成功
  *   - ESP_FAIL: LVGL 引擎初始化失败
@@ -87,7 +86,8 @@ esp_err_t ui_service_show_toast(const char *title, const char *message,
  *   - timeout_ms: [in] 弹窗超时等待时间（毫秒），超时自动关闭
  * 做哪些处理：创建居中全屏遮罩层与确认提示框，
  *             提示用户按下物理 BOOT 键完成确认；
- *             订阅 EVENT_KEY_PRESSED 后自动关闭弹窗。
+ *             关闭弹窗由调用方通过 ui_service_dismiss_security_modal() 完成——
+ *             本服务不订阅任何按键事件。
  * 返回哪些值：
  *   - ESP_OK: Modal 弹窗创建成功
  */

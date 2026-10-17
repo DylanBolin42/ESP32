@@ -32,28 +32,26 @@
 | 事件 ID 宏定义 | 十六进制值 | 事件类型描述 | 载荷结构 / 触发者 |
 | :--- | :--- | :--- | :--- |
 | `EVENT_SYS_BOOT_COMPLETE` | `0x0001` | 系统引导及全服务初始化完成 | 无载荷 (`main.cpp`) |
-| `EVENT_KEY_PRESSED` | `0x0010` | 物理按键 (BOOT / Power) 按下 | 无载荷 (`ButtonHAL`) |
+| `EVENT_KEY_PRESSED` | `0x0010` | 物理按键 (BOOT / Power) 按下 | 无载荷。**保留定义，当前无发布者**：真实按键由 `main/ctap2_glue.c` 直接轮询 `button_hal_is_pressed()`，不走事件总线 |
 | `EVENT_BATTERY_UPDATE` | `0x0020` | PMIC 电池电量/状态更新 | `uint8_t percent` (`BatteryService`) |
 | `EVENT_RTC_TICK` | `0x0030` | RTC 硬件时间每秒/每分 Tick | `rtc_time_t` (`RTCService`) |
-| `EVENT_SECURITY_CONFIRM` | `0x0100` | FIDO2 / 安全验证二次确认请求 | `security_confirm_req_t` (`SecurityService`) |
 | `EVENT_NOTIFICATION_POSTED`| `0x0200` | 全局系统通知发布 | `notification_payload_t` (`NotificationService`) |
 | `EVENT_NETWORK_CONNECTED` | `0x0300` | 网络连接建立 | 无载荷 (`NetworkService`) |
 
-### 解耦交互解构（以 FIDO2 人机验证为例）：
+### 解耦交互解构（以系统通知为例）
 
 ```text
-[SecurityService]                          [EventBus]                           [UIService]
+[NotificationService]                      [EventBus]                           [UIService]
        |                                       |                                    |
-       |--- 1. security_confirm() ------------>|                                    |
-       |    publish(EVENT_SECURITY_CONFIRM)    |--- 2. OnEvent(EVENT_SECURITY_CONFIRM)->|
-       |                                       |       Render Security Modal Prompt |
-       |                                       |                                    |
-       |<-- 4. OnEvent(EVENT_KEY_PRESSED) <----|                                    |
-       |       Passes Human Verification       |                                    |
-                                               ^
-                                               | (3. User Presses BOOT Key)
-                                         [Button HAL]
+       |--- 1. notification_service_post() --->|                                    |
+       |    publish(EVENT_NOTIFICATION_POSTED) |--- 2. OnEvent(...) -------------->|
+       |                                       |       Render Toast                 |
 ```
+
+> 安全确认弹窗不在本图中：它此前由已删除的 `SecurityService` 发布 `EVENT_SECURITY_CONFIRM`
+> 触发，是一条假链路。真正的用户到场由 `main/ctap2_glue.c` 直接轮询 BOOT 键完成；
+> 屏上确认框的设计见
+> `docs/superpowers/specs/2026-10-03-amoled-security-prompt-design.md` 第 7 节。
 
 ---
 
@@ -77,7 +75,7 @@ firmware/
     ├── ctap2/                      # [C] FIDO2/CTAP2.1 协议核心、CBOR 编解码、CTAPHID 传输
     ├── mkek/                       # [C] 设备主密钥：纯策略层 + eFuse/HMAC 后端层
     ├── event_bus/                  # [C/C++] 全局统一事件发布/订阅中心 (Pub/Sub)
-    ├── services/                   # [C++] 业务服务层 (SecurityService, UIService, NotificationService 等)
+    ├── services/                   # [C++] 业务服务层 (UIService, NotificationService 等)
     ├── app_framework/              # [C++] App 纯虚基类与 AppManager 生命周期调度器
     ├── apps/                       # [C++] 独立业务 App (ClockApp, AIClientApp, LinuxMonitorApp)
     └── third_party/                # 第三方库隔离区（当前只有本项目自己的 adapter 与桩，见该目录 README）

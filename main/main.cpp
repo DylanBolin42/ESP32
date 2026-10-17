@@ -1,6 +1,6 @@
 /**
  * @file main.cpp
- * @brief 系统固件主入口 (Phase 6 更新：多 App 生命周期轮转与事件流集成)
+ * @brief 系统固件主入口
  */
 
 #include "esp_log.h"

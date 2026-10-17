@@ -1,6 +1,6 @@
 /**
  * @file services.cpp
- * @brief 系统服务层统一实现 (Phase 5 更新：SecurityService 深入对接 pico_fido_adapter)
+ * @brief 系统服务层统一实现
  */
 
 #include <cstring>

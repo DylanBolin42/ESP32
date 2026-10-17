@@ -31,7 +31,7 @@ App Layer → Service Layer → HAL Layer → Driver Layer → Board (BSP)
 ```
 
 - **No cross-layer calls**: an App may not include `hal/` or `drivers/` headers or touch GPIO/I2C/SPI directly.
-- **No direct module-to-module calls**: services communicate only through `event_bus` (pub/sub), never by including each other's headers. `SecurityService` and `UIService` are the canonical example (see the sequence diagram in `README.md`).
+- **No direct module-to-module calls**: services communicate only through `event_bus` (pub/sub), never by including each other's headers. `NotificationService` publishing `EVENT_NOTIFICATION_POSTED` and `UIService` subscribing to it is the canonical example (see the sequence diagram in `README.md`).
 - Dependencies are declared per component in each `components/*/CMakeLists.txt` via `REQUIRES`; that graph is the enforced subset of the rule above. Adding an include usually means adding a `REQUIRES` entry.
 
 ## Boot flow
