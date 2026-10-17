@@ -5,7 +5,7 @@
  * 本组件的分层位置介于传输层与业务层之间：
  *
  *   usb_hal (TinyUSB/CTAPHID)  ─┐
- *                                ├─→  ctap2_process()  ─→  SecurityService (用户到场)
+ *                                ├─→  ctap2_process()  ─→  用户到场回调（ctap2_env.h，由 main/ctap2_glue.c 注入）
  *   串口调试通道 (开发期)        ─┘
  *
  * ctap2_process() 刻意做成纯函数：输入是完整的 CTAP2 请求字节（命令码 + CBOR

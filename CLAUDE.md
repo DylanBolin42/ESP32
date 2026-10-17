@@ -22,7 +22,7 @@ idf.py -p /dev/ttyACM0 flash monitor   # Ctrl-] to exit monitor
 idf.py menuconfig
 ```
 
-There is **no test suite, linter, or `sdkconfig.defaults`** in this repo. Verification is done by flashing and reading serial logs; `main/main.cpp` contains self-check routines (`run_phase5_fido2_test`, `run_phase6_app_rotation_test`) that log PASS/FAIL on boot.
+There is **no linter**. Two host test suites exist: `components/mkek/host_test/run.sh` and `components/ctap2/host_test/run.sh`. Firmware verification is otherwise done by flashing and reading logs. Build-time defaults live in `sdkconfig.defaults` (the USB HID variant overlays `sdkconfig.hid`).
 
 ## Layering (hard constraint — enforced by convention, not tooling)
 
@@ -31,7 +31,7 @@ App Layer → Service Layer → HAL Layer → Driver Layer → Board (BSP)
 ```
 
 - **No cross-layer calls**: an App may not include `hal/` or `drivers/` headers or touch GPIO/I2C/SPI directly.
-- **No direct module-to-module calls**: services communicate only through `event_bus` (pub/sub), never by including each other's headers. `SecurityService` and `UIService` are the canonical example (see the sequence diagram in `README.md`).
+- **No direct module-to-module calls**: services communicate only through `event_bus` (pub/sub), never by including each other's headers. `NotificationService` publishing `EVENT_NOTIFICATION_POSTED` and `UIService` subscribing to it is the canonical example (see the sequence diagram in `README.md`).
 - Dependencies are declared per component in each `components/*/CMakeLists.txt` via `REQUIRES`; that graph is the enforced subset of the rule above. Adding an include usually means adding a `REQUIRES` entry.
 
 ## Boot flow
