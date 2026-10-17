@@ -22,7 +22,7 @@ idf.py -p /dev/ttyACM0 flash monitor   # Ctrl-] to exit monitor
 idf.py menuconfig
 ```
 
-There is **no test suite, linter, or `sdkconfig.defaults`** in this repo. Verification is done by flashing and reading serial logs; `main/main.cpp` contains self-check routines (`run_phase5_fido2_test`, `run_phase6_app_rotation_test`) that log PASS/FAIL on boot.
+There is **no linter**. Two host test suites exist: `components/mkek/host_test/run.sh` and `components/ctap2/host_test/run.sh`. Firmware verification is otherwise done by flashing and reading logs. Build-time defaults live in `sdkconfig.defaults` (the USB HID variant overlays `sdkconfig.hid`).
 
 ## Layering (hard constraint — enforced by convention, not tooling)
 
