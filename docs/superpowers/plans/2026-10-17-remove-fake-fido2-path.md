@@ -259,6 +259,7 @@ git commit -m "refactor: remove the fake FIDO2 adapter and SecurityService"
 - Modify: `components/third_party/README.md`（当前状态）
 - Modify: `main/main.cpp`（文件头注释）
 - Modify: `components/services/services.cpp`（文件头注释）
+- Modify: `components/ctap2/include/ctap2/ctap2.h`（**只改一行注释**——见 Step 7；这是对“不修改 `components/ctap2/`”的一处刻意例外，已由控制器裁决）
 
 **Interfaces:**
 - Consumes: Task 2 已删除事件与服务。
@@ -374,7 +375,23 @@ git commit -m "refactor: remove the fake FIDO2 adapter and SecurityService"
  * @brief 系统服务层统一实现
 ```
 
-- [ ] **Step 7: 文档残留扫描**
+- [ ] **Step 7: `components/ctap2/include/ctap2/ctap2.h` 的架构图**
+
+第 8 行画着一条**从来不存在**的调用边：
+
+```c
+ *                                ├─→  ctap2_process()  ─→  SecurityService (用户到场)
+```
+
+真实的用户到场是 `components/ctap2/include/ctap2/ctap2_env.h` 里注入的 `ctap2_user_presence_fn` 回调，由 `main/ctap2_glue.c` 接 BOOT 键。改为：
+
+```c
+ *                                ├─→  ctap2_process()  ─→  用户到场回调（ctap2_env.h，由 main/ctap2_glue.c 注入）
+```
+
+**只改这一行注释，不改任何代码。** 这是本计划对“不修改 `components/ctap2/`”的唯一例外。
+
+- [ ] **Step 8: 文档残留扫描**
 
 ```bash
 grep -rn 'pico_fido_adapter\|SecurityService\|EVENT_SECURITY_CONFIRM\|security_confirm_req_t' --include="*.md" --include="*.c" --include="*.cpp" --include="*.h" . | grep -v '^./build/' | grep -v '^./docs/superpowers/'
@@ -382,7 +399,7 @@ grep -rn 'pico_fido_adapter\|SecurityService\|EVENT_SECURITY_CONFIRM\|security_c
 
 预期：无输出（exit 1）。`docs/superpowers/` 下的 spec 与旧计划是历史记录，**允许保留**这些词。
 
-- [ ] **Step 8: 构建与宿主测试**
+- [ ] **Step 9: 构建与宿主测试**
 
 ```bash
 . $IDF_PATH/export.sh
@@ -393,7 +410,7 @@ bash components/ctap2/host_test/run.sh
 
 预期：构建成功；`17/0`；`36/36`。
 
-- [ ] **Step 9: 提交**
+- [ ] **Step 10: 提交**
 
 ```bash
 git add -A
