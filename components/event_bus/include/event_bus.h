@@ -22,7 +22,6 @@ extern "C" {
 #define EVENT_KEY_PRESSED               0x0010  /**< 物理按键 (BOOT / Power) 按下事件 */
 #define EVENT_BATTERY_UPDATE            0x0020  /**< PMIC 电池电量或充电状态变更事件 */
 #define EVENT_RTC_TICK                  0x0030  /**< RTC 硬件秒/分 Tick 更新事件 */
-#define EVENT_SECURITY_CONFIRM          0x0100  /**< 安全操作 (FIDO2/认证) 请求人机交互确认事件 */
 #define EVENT_NOTIFICATION_POSTED       0x0200  /**< 全局系统通知发布事件 */
 #define EVENT_NETWORK_CONNECTED         0x0300  /**< 网络 (WiFi/BLE) 连接建立事件 */
 
