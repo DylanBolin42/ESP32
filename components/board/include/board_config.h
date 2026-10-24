@@ -15,6 +15,10 @@ extern "C" {
 /*                              I2C 主总线配置                                */
 /* ========================================================================= */
 #define BOARD_I2C_PORT              0           /**< 主 I2C 控制器编号 */
+/* 2026-10-24 实机扫描确认（0x08-0x77）：0x18 ES8311、0x20 TCA9554、
+   0x34 AXP2101、0x51 PCF85063、0x6B QMI8658 均有应答。
+   触摸控制器未应答——其复位/供电很可能在 TCA9554 或 AXP2101 上，
+   做触摸之前必须先打开，不能直接推断为接线错误。 */
 #define BOARD_I2C_SDA_PIN           15          /**< I2C SDA 引脚（触摸、IMU、RTC、PMIC 共用） */
 #define BOARD_I2C_SCL_PIN           14          /**< I2C SCL 引脚 */
 #define BOARD_I2C_FREQ_HZ           400000      /**< I2C 传输速率 (400kHz Fast Mode) */
