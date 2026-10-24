@@ -251,8 +251,15 @@ static void ctaphid_handle_init(uint32_t cid, const uint8_t *p, size_t len) {
  */
 static void ctaphid_dispatch(uint32_t cid, uint8_t cmd, const uint8_t *p, size_t len) {
     /* 把每一条收到的命令都记下来。排查"主机说收到的状态码我们根本没发过"这类
-       问题时，没有这份流水就只能靠猜——而主机侧只看得见它自己那一半。 */
-    ESP_LOGI(TAG, "收到 CTAPHID 命令 0x%02X，净荷 %zu 字节", cmd, len);
+       问题时，没有这份流水就只能靠猜——而主机侧只看得见它自己那一半。
+       唯独取日志这条命令要降到 DEBUG：它读走的正是日志本身，若也按 INFO 记，
+       每取一轮就多一条新日志，4096 字节的缓冲（约 60 行）会被自己的噪声填满，
+       客户端永远取不完。 */
+    if (cmd == CTAPHID_CMD_VENDOR_LOG) {
+        ESP_LOGD(TAG, "收到 CTAPHID 命令 0x%02X，净荷 %zu 字节", cmd, len);
+    } else {
+        ESP_LOGI(TAG, "收到 CTAPHID 命令 0x%02X，净荷 %zu 字节", cmd, len);
+    }
 
     switch (cmd) {
         case CTAPHID_CMD_INIT:
