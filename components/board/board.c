@@ -14,6 +14,10 @@ static const char *TAG = "BOARD_BSP";
 
 static i2c_master_bus_handle_t s_i2c_bus_handle = NULL;
 
+i2c_master_bus_handle_t board_i2c_bus(void) {
+    return s_i2c_bus_handle;
+}
+
 esp_err_t board_init(void) {
     ESP_LOGI(TAG, "========== Initializing Board BSP (Waveshare ESP32-S3-Touch-AMOLED-1.8) ==========");
 
@@ -30,8 +34,13 @@ esp_err_t board_init(void) {
     };
 
     ESP_LOGI(TAG, "Initializing I2C Master Bus on SDA: GPIO %d, SCL: GPIO %d", BOARD_I2C_SDA_PIN, BOARD_I2C_SCL_PIN);
-    // 挂载总线
-    (void)s_i2c_bus_handle; // 暂存全局句柄
+    // 挂载总线。此前这里只有一句 (void)s_i2c_bus_handle，总线从未真正建立，
+    // 后面所有挂在 I2C 上的初始化都等于没有接线。
+    esp_err_t i2c_ret = i2c_new_master_bus(&i2c_bus_config, &s_i2c_bus_handle);
+    if (i2c_ret != ESP_OK) {
+        ESP_LOGE(TAG, "I2C 总线创建失败: %s", esp_err_to_name(i2c_ret));
+        return i2c_ret;
+    }
 
     // Step 2: 初始化 AXP2101 PMIC 并开启板载 3.3V 电源轨
     if (axp2101_init() != ESP_OK) {

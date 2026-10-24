@@ -46,6 +46,16 @@ esp_err_t ui_service_init(void) {
         return ret;
     }
 
+    // 显示 bring-up：LVGL 尚未接入，先用整屏纯红证明 QSPI 通路与面板初始化成功。
+    // 看不到红色说明面板初始化或引脚不对，而不是"UI 还没写"。
+    esp_err_t fill_ret = display_hal_fill(0xF800);
+    if (fill_ret != ESP_OK) {
+        // 显示只是附属功能，失败不应阻止认证器等核心功能启动
+        ESP_LOGE(TAG, "[UIService] 显示 bring-up 填充失败: %s", esp_err_to_name(fill_ret));
+    } else {
+        ESP_LOGI(TAG, "[UIService] 显示 bring-up：整屏已填充红色");
+    }
+
     // 通过 EventBus 订阅全局通知发布事件
     event_bus_subscribe(EVENT_NOTIFICATION_POSTED, ui_on_notification_event, NULL);
 

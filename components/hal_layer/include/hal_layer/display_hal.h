@@ -9,7 +9,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "esp_err.h"
-#include "amoled_sh8601.h"  /* display_area_t 定义在驱动层，HAL 向下依赖驱动 */
+#include "amoled_panel.h"  /* display_area_t 定义在驱动层，HAL 向下依赖驱动 */
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,6 +40,20 @@ esp_err_t display_hal_init(void);
  *   - ESP_ERR_INVALID_ARG: 坐标参数越界或指针为空
  */
 esp_err_t display_hal_flush(const display_area_t *area, const uint16_t *color_map);
+
+/**
+ * @brief 用单一颜色填满整屏
+ *
+ * @details
+ * 传入参数：
+ *   - color: [in] RGB565 颜色值
+ * 做哪些处理：逐行推送到面板，用于 bring-up 阶段确认显示通路是否打通。
+ * 返回哪些值：
+ *   - ESP_OK: 整屏填充完成
+ *   - ESP_ERR_INVALID_STATE: 显示控制器尚未初始化
+ *   - 其它: 底层传送失败的错误码
+ */
+esp_err_t display_hal_fill(uint16_t color);
 
 /**
  * @brief 设置显示屏背光/亮度

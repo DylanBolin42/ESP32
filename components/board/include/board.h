@@ -8,6 +8,7 @@
 #define BOARD_H
 
 #include "esp_err.h"
+#include "driver/i2c_master.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -43,6 +44,18 @@ esp_err_t board_init(void);
  *   - ESP_OK: 卸载成功
  */
 esp_err_t board_deinit(void);
+
+/**
+ * @brief 取得板级共享 I2C 主总线句柄
+ *
+ * @details
+ * 传入参数：无
+ * 做哪些处理：返回 board_init() 创建的总线句柄，供驱动层探测或挂载从机。
+ * 返回哪些值：
+ *   - 非 NULL: 总线句柄
+ *   - NULL: 总线尚未创建
+ */
+i2c_master_bus_handle_t board_i2c_bus(void);
 
 /**
  * @brief 控制板级进入低功耗睡眠模式

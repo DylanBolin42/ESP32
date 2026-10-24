@@ -15,8 +15,8 @@ extern "C" {
 /*                              I2C 主总线配置                                */
 /* ========================================================================= */
 #define BOARD_I2C_PORT              0           /**< 主 I2C 控制器编号 */
-#define BOARD_I2C_SDA_PIN           3           /**< I2C SDA 引脚 */
-#define BOARD_I2C_SCL_PIN           4           /**< I2C SCL 引脚 */
+#define BOARD_I2C_SDA_PIN           15          /**< I2C SDA 引脚（触摸、IMU、RTC、PMIC 共用） */
+#define BOARD_I2C_SCL_PIN           14          /**< I2C SCL 引脚 */
 #define BOARD_I2C_FREQ_HZ           400000      /**< I2C 传输速率 (400kHz Fast Mode) */
 
 /* I2C 从机设备地址定义 */
@@ -29,13 +29,16 @@ extern "C" {
 /* ========================================================================= */
 #define BOARD_LCD_WIDTH             368         /**< AMOLED 屏幕宽度 (像素) */
 #define BOARD_LCD_HEIGHT            448         /**< AMOLED 屏幕高度 (像素) */
-#define BOARD_LCD_CS_PIN            9           /**< 屏幕 SPI/QSPI 片选 CS 引脚 */
-#define BOARD_LCD_PCLK_PIN          10          /**< 屏幕 SPI 时钟 SCLK 引脚 */
-#define BOARD_LCD_DATA0_PIN         11          /**< 屏幕 QSPI Data 0 引脚 */
-#define BOARD_LCD_DATA1_PIN         12          /**< 屏幕 QSPI Data 1 引脚 */
-#define BOARD_LCD_DATA2_PIN         13          /**< 屏幕 QSPI Data 2 引脚 */
-#define BOARD_LCD_DATA3_PIN         14          /**< 屏幕 QSPI Data 3 引脚 */
-#define BOARD_LCD_RST_PIN           21          /**< 屏幕硬件复位 RST 引脚 */
+/* 引脚取自厂商示例仓库的 pin_config.h（examples/arduino/libraries/Mylibrary）。
+   此前这里的值与 I2S 定义互相冲突（同一批 GPIO 被同时定义成 QSPI 和 I2S），
+   是错的——不要拿它当依据，实机点亮才算确认。 */
+#define BOARD_LCD_CS_PIN            12          /**< 屏幕 SPI/QSPI 片选 CS 引脚 */
+#define BOARD_LCD_PCLK_PIN          11          /**< 屏幕 SPI 时钟 SCLK 引脚 */
+#define BOARD_LCD_DATA0_PIN         4           /**< 屏幕 QSPI Data 0 引脚 */
+#define BOARD_LCD_DATA1_PIN         5           /**< 屏幕 QSPI Data 1 引脚 */
+#define BOARD_LCD_DATA2_PIN         6           /**< 屏幕 QSPI Data 2 引脚 */
+#define BOARD_LCD_DATA3_PIN         7           /**< 屏幕 QSPI Data 3 引脚 */
+#define BOARD_LCD_RST_PIN           (-1)        /**< 面板无独立复位脚，初始化走软件复位 */
 
 /* ========================================================================= */
 /*                          ES8311 音频 Codec / I2S 配置                      */
@@ -43,16 +46,16 @@ extern "C" {
 #define BOARD_I2S_PORT              0           /**< I2S 控制器编号 */
 #define BOARD_I2S_MCLK_PIN          16          /**< I2S 主时钟 MCLK 引脚 */
 #define BOARD_I2S_BCLK_PIN          9           /**< I2S 位时钟 BCLK 引脚 */
-#define BOARD_I2S_LRCK_PIN          10          /**< I2S 左右声道选择 LRCK 引脚 */
-#define BOARD_I2S_DOUT_PIN          11          /**< I2S 扬声器数据输出 DOUT 引脚 */
-#define BOARD_I2S_DIN_PIN           12          /**< I2S 麦克风数据输入 DIN 引脚 */
+#define BOARD_I2S_LRCK_PIN          45          /**< I2S 左右声道选择 LRCK/WS 引脚 */
+#define BOARD_I2S_DOUT_PIN          10          /**< I2S 扬声器数据输出 DOUT 引脚 */
+#define BOARD_I2S_DIN_PIN           8           /**< I2S 麦克风数据输入 DIN 引脚 */
 #define BOARD_PA_EN_PIN             46          /**< 外部功放使能 PA_EN 引脚 */
 
 /* ========================================================================= */
 /*                               物理按键与中断                               */
 /* ========================================================================= */
 #define BOARD_BOOT_BTN_PIN          0           /**< BOOT 按键 GPIO 引脚 (低电平有效) */
-#define BOARD_PMIC_IRQ_PIN          21          /**< AXP2101 中断输入 GPIO 引脚 */
+#define BOARD_TOUCH_INT_PIN         21          /**< FT3168/CST820 触摸中断引脚 */
 
 #ifdef __cplusplus
 }
