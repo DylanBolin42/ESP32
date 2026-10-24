@@ -70,7 +70,7 @@ firmware/
 └── components/
     ├── board/                      # [C/C++] BSP 板级硬件、I2C 总线初始化与低功耗控制
     │   └── include/board_config.h  # 板级全局硬件引脚映射配置
-    ├── drivers/                    # [C] 芯片底层驱动 (axp2101, pcf85063, es8311, amoled_sh8601)
+    ├── drivers/                    # [C] 芯片底层驱动 (axp2101, pcf85063, es8311, amoled_panel)
     ├── hal_layer/                  # [C] 统一外设 HAL 接口与 Driver 对接缝合
     ├── ctap2/                      # [C] FIDO2/CTAP2.1 协议核心、CBOR 编解码、CTAPHID 传输
     ├── mkek/                       # [C] 设备主密钥：纯策略层 + eFuse/HMAC 后端层
@@ -135,8 +135,8 @@ MKEK = HMAC-SHA256(eFuse BLOCK_KEY5, "ctap2-mkek-v1")
 [third_party/lvgl_adapter]   ← LVGL 与 display_hal 桥接适配器
     ↓ 调用 display_hal_flush()
 [HAL Layer]
-    ↓ 调用 amoled_sh8601_flush_area()
-[Driver Layer (AMOLED SH8601)]
+    ↓ 调用 amoled_panel_flush_area()
+[Driver Layer (AMOLED CO5300)]
 ```
 
 ### LVGL 接入方式
