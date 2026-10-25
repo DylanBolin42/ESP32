@@ -27,6 +27,7 @@ extern "C" {
 #define AXP2101_I2C_ADDR            0x34        /**< AXP2101 PMIC 器件地址 */
 #define PCF85063_I2C_ADDR           0x51        /**< PCF85063 RTC 器件地址 */
 #define ES8311_I2C_ADDR             0x18        /**< ES8311 音频 Codec 器件地址 */
+#define BOARD_TOUCH_I2C_ADDR        0x38        /**< FT3168 触摸控制器地址（需 TCA9554 先上电） */
 
 /* ========================================================================= */
 /*                            AMOLED 屏幕总线配置                             */

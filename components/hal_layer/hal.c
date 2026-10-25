@@ -24,6 +24,12 @@ esp_err_t hal_init_all(void) {
         return ESP_FAIL;
     }
 
+    /* 触摸排在扩展器与显示之后：芯片的复位/供电由扩展器控制，
+       厂商 BSP 的顺序也是先显示后触摸。失败只告警——显示与认证器不依赖它。 */
+    if (touch_hal_init() != ESP_OK) {
+        ESP_LOGW(TAG, "Touch HAL init failed，触摸将不可用");
+    }
+
     if (audio_hal_init() != ESP_OK) {
         ESP_LOGE(TAG, "Audio HAL init failed!");
         return ESP_FAIL;
