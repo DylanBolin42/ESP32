@@ -12,6 +12,7 @@
 #ifndef UI_SERVICE_H
 #define UI_SERVICE_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
 
@@ -78,31 +79,118 @@ esp_err_t ui_service_show_toast(const char *title, const char *message,
                                  uint32_t duration_ms, ui_toast_position_t pos);
 
 /**
- * @brief 弹出安全确认 Modal 弹窗（居中阻断式）
+ * @brief 安全确认的操作类型
+ *
+ * @details
+ * 注册与登录对用户是不同的风险，必须区分显示。
+ * 刻意不复用 ctap2 的枚举：services 不得包含 ctap2 的头文件，
+ * 转换由组装点 main/ctap2_glue.c 负责。
+ */
+typedef enum {
+    UI_SECURITY_OP_MAKE_CREDENTIAL = 0,  /**< 注册新凭据 */
+    UI_SECURITY_OP_GET_ASSERTION,        /**< 登录签名 */
+} ui_security_op_t;
+
+/**
+ * @brief 安全确认弹窗的内容
+ *
+ * @details
+ * rp_id / user_name 必须已经净化：仅可打印 ASCII、NUL 结尾。
+ * rp_id_truncated 为 true 时界面必须给出可见提示（截断不能悄悄发生）。
+ */
+typedef struct {
+    ui_security_op_t op;
+    char             rp_id[128];
+    bool             rp_id_truncated;
+    char             user_name[64];
+    bool             has_user_name;
+    uint32_t         timeout_ms;
+} ui_security_prompt_t;
+
+/**
+ * @brief 用户对安全确认的决定
+ */
+typedef enum {
+    UI_SECURITY_DECISION_NONE = 0,       /**< 尚无决定 */
+    UI_SECURITY_DECISION_CONFIRM,        /**< 确认 */
+    UI_SECURITY_DECISION_DENY,           /**< 拒绝 */
+} ui_security_decision_t;
+
+/**
+ * @brief 请求显示安全确认弹窗
  *
  * @details
  * 传入参数：
- *   - prompt: [in] 显示给用户的安全操作提示文本
- *   - timeout_ms: [in] 弹窗超时等待时间（毫秒），超时自动关闭
- * 做哪些处理：创建居中全屏遮罩层与确认提示框，
- *             提示用户按下物理 BOOT 键完成确认；
- *             关闭弹窗由调用方通过 ui_service_dismiss_security_modal() 完成——
- *             本服务不订阅任何按键事件。
+ *   - p: [in] 弹窗内容
+ * 做哪些处理：拷贝内容并置请求标志；**本函数不碰任何 lv_***，
+ *            真正的界面创建发生在主任务的 ui_service_update() 里。
+ *            因此可以从任意任务调用（例如 CTAP2 的工作线程）。
  * 返回哪些值：
- *   - ESP_OK: Modal 弹窗创建成功
+ *   - ESP_OK: 请求已记录
+ *   - ESP_ERR_INVALID_ARG: p 为空
  */
-esp_err_t ui_service_show_security_modal(const char *prompt, uint32_t timeout_ms);
+esp_err_t ui_service_security_prompt_show(const ui_security_prompt_t *p);
 
 /**
- * @brief 关闭当前显示的安全确认 Modal 弹窗
+ * @brief 请求关闭安全确认弹窗
  *
  * @details
  * 传入参数：无
- * 做哪些处理：销毁 Modal 控件与遮罩层，恢复正常 App 画布显示。
+ * 做哪些处理：置关闭标志，实际的控件销毁发生在 ui_service_update() 里。
  * 返回哪些值：
- *   - ESP_OK: 关闭成功
+ *   - ESP_OK: 请求已记录
  */
-esp_err_t ui_service_dismiss_security_modal(void);
+esp_err_t ui_service_security_prompt_dismiss(void);
+
+/**
+ * @brief 操作结果的三种状态
+ *
+ * @details
+ * REJECTED 与 FAILED 必须分开：前者是用户主动拒绝，后者是设备/协议出了问题。
+ * 把"用户拒绝"显示成 FAILED，会让用户以为设备坏了。
+ */
+typedef enum {
+    UI_RESULT_SUCCEED = 0,   /**< 成功：绿色对勾 */
+    UI_RESULT_REJECTED,      /**< 用户拒绝：灰色拒绝手势 */
+    UI_RESULT_FAILED,        /**< 出现错误：红色叉 */
+} ui_result_t;
+
+/**
+ * @brief 显示操作结果反馈（3 秒后自动消失）
+ *
+ * @details
+ * 传入参数：
+ *   - result: [in] 结果状态
+ * 做哪些处理：只置请求标志；界面创建与 3 秒后的自动关闭都在主任务的
+ *            ui_service_update() 里完成，因此可以从任意任务调用。
+ * 返回哪些值：
+ *   - ESP_OK: 请求已记录
+ */
+esp_err_t ui_service_show_security_result(ui_result_t result);
+
+/**
+ * @brief 写入用户决定（预留接缝）
+ *
+ * @details
+ * 今天没有任何代码调用它；将来触摸按钮或物理按键会在这里写入决定。
+ * 保留它是为了明确「决定从哪里来」这一个接缝，而不是死代码。
+ * 传入参数：
+ *   - d: [in] 确认或拒绝
+ * 返回哪些值：无
+ */
+void ui_service_security_prompt_resolve(ui_security_decision_t d);
+
+/**
+ * @brief 取走用户决定
+ *
+ * @details
+ * 传入参数：无
+ * 做哪些处理：返回当前决定并清空为「尚无决定」。
+ * 返回哪些值：
+ *   - UI_SECURITY_DECISION_NONE: 尚无决定
+ *   - UI_SECURITY_DECISION_CONFIRM / DENY: 用户已作出决定
+ */
+ui_security_decision_t ui_service_security_prompt_take_decision(void);
 
 /**
  * @brief 为前台 App 创建独立的绘制画布区域

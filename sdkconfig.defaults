@@ -46,3 +46,29 @@ CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
+
+# ---- LVGL ----
+#
+# 16 位色深与面板一致；字体只启用界面实际用到的几号，
+# 每多启用一档就是几十 KB 的 flash。
+CONFIG_LV_COLOR_DEPTH_16=y
+CONFIG_LV_FONT_MONTSERRAT_14=y
+CONFIG_LV_FONT_MONTSERRAT_24=y
+CONFIG_LV_FONT_MONTSERRAT_28=y
+CONFIG_LV_FONT_MONTSERRAT_48=y
+
+# ---- LVGL 刷新周期 ----
+#
+# 默认 33 ms（约 30 fps）。屏幕是整屏刷新，真正瓶颈在 QSPI 传输；
+# 把周期降到 16 ms，让渲染不要成为额外限制。
+CONFIG_LV_DEF_REFR_PERIOD=16
+
+# ---- 编译优化 ----
+#
+# 默认 -Os 偏重体积。整屏软件渲染是 CPU 密集的，改用 -O2。
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# ---- 字体 ----
+#
+# 界面文案统一英文，不启用 CJK 字体（内置 CJK 字体约 500 KB）。
+# 唯一非拉丁字形是拒绝状态的手势图标，见 services/ui_font_reject_64.c。

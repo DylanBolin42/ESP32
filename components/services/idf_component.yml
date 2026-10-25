@@ -1,0 +1,8 @@
+## UI 需要 LVGL。
+##
+## 为什么用托管组件：ESP-IDF 不自带 LVGL。版本锁定 9.6.x——本工程的 UI 代码
+## 直接使用 v9 的 display/indev API（lv_display_create / lv_indev_create），
+## 与 v8 不兼容，不能只写 ">=8"。
+dependencies:
+  lvgl/lvgl:
+    version: "^9.6.0"

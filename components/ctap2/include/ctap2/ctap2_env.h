@@ -25,6 +25,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -51,19 +52,52 @@ typedef enum {
 } ctap2_up_result_t;
 
 /**
+ * @brief 用户到场请求的操作类型
+ *
+ * @details
+ * 注册与登录对用户是不同的风险——"我要给这个站点造一把新钥匙"与
+ * "我要用已有钥匙给这个站点签名"，用户该有的警惕程度不同。
+ * 只显示 rpId 会把这个区别抹掉，所以必须把 op 传给集成方。
+ */
+typedef enum {
+    CTAP2_UP_OP_MAKE_CREDENTIAL = 0,  /**< 注册新凭据 */
+    CTAP2_UP_OP_GET_ASSERTION,        /**< 登录签名 */
+} ctap2_up_op_t;
+
+/**
+ * @brief 用户到场请求的上下文
+ *
+ * @details
+ * 三条约束：
+ *   1. 传长度，不传 C 字符串。CBOR 来的字节既不保证 NUL 结尾，也不保证是
+ *      合法 UTF-8；当 C 字符串用就是越界读。
+ *   2. **指针只在回调返回前有效**；集成方要保留必须自己拷贝。
+ *   3. rp_id / user_name 是原始字节，显示前必须由集成方净化。
+ */
+typedef struct {
+    ctap2_up_op_t  op;
+    const uint8_t *rp_id;        /**< 不保证 NUL 结尾 */
+    size_t         rp_id_len;
+    const uint8_t *user_name;    /**< 可为 NULL（GetAssertion 没有用户名） */
+    size_t         user_name_len;
+    uint32_t       timeout_ms;
+} ctap2_up_request_t;
+
+/**
  * @brief 用户到场确认回调
  *
  * @details
  * 传入参数：
- *   - timeout_ms: [in] 最长等待时间（毫秒）
+ *   - req: [in] 本次请求的上下文（见上方三条约束）
  * 做哪些处理：由集成方实现。应当阻塞直到用户确认、明确拒绝或超时。
  *            实现**不得**在用户无动作时返回"确认"。
  * 返回哪些值：
  *   - CTAP2_UP_CONFIRMED: 用户确认
  *   - CTAP2_UP_DENIED: 用户拒绝
- *   - CTAP2_UP_TIMEOUT: 超过 timeout_ms 仍无动作
+ *   - CTAP2_UP_TIMEOUT: 超过 req->timeout_ms 仍无动作
+ *   - CTAP2_UP_CANCELLED: 主机撤销了本次请求
  */
-typedef ctap2_up_result_t (*ctap2_user_presence_fn)(uint32_t timeout_ms);
+typedef ctap2_up_result_t (*ctap2_user_presence_fn)(const ctap2_up_request_t *req);
 
 /**
  * @brief 主密钥载入回调

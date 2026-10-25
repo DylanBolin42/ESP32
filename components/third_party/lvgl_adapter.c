@@ -1,62 +1,173 @@
 /**
  * @file lvgl_adapter.c
  * @brief LVGL 图形引擎适配器实现
- * @details 负责将 LVGL 的刷屏回调绑定到 display_hal_flush()，
- *          分配 PSRAM 友好的双帧显示缓冲区。
- *          Phase 4 为适配器桩实现，Phase 4 接入 LVGL 源码后替换为真实调用。
+ *
+ * @details
+ * 本文件是工程里少数允许出现 lv_* 的地方之一（另一处是 UIService 的
+ * ui_prompt.c，且同样只在主任务的 ui_service_update() 路径上被调用）。
+ *
+ * 刷新方式选的是**整屏刷新**（LV_DISPLAY_RENDER_MODE_FULL）而不是局部刷新：
+ * 面板控制器要求刷新区域四条边都是偶数，局部刷新的区域不保证这一点；
+ * 整屏刷新每次都是 (0,0)-(W,H)，天然满足。代价是每帧多渲染一些像素，
+ * 对一块 368×448 的静态界面完全可以接受，换来的是不需要在驱动里做坐标补偿。
  */
 
 #include "lvgl_adapter.h"
 #include "hal_layer/display_hal.h"
+#include "hal_layer/touch_hal.h"
 #include "board_config.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "lvgl.h"
+#include <string.h>
 
 static const char *TAG = "LVGL_ADAPTER";
 
-/* ========================================================================= */
-/*   注意：下列 lv_* 调用在 Phase 4 真正接入 LVGL 库后取消注释并替换       */
-/* ========================================================================= */
+/** 局部渲染缓冲：宽度 × 40 行（双缓冲）。
+ *  渲染按脏区域走，传输仍然是整屏——面板不接受任意小窗口（会出毛边），
+ *  但我们没必要每帧重新渲染整屏。 */
+#define LVGL_FB_LINES   (BOARD_LCD_WIDTH * 40)
+#define LVGL_FB_BYTES   (LVGL_FB_LINES * sizeof(uint16_t))
+#define LVGL_FULL_BYTES (BOARD_LCD_WIDTH * BOARD_LCD_HEIGHT * sizeof(uint16_t))
 
-/* LVGL 显示缓冲区大小：屏幕宽度 × 40 行，使用 PSRAM 分配                  */
-#define LVGL_DRAW_BUF_LINES   40
-#define LVGL_BUF_SIZE         (BOARD_LCD_WIDTH * LVGL_DRAW_BUF_LINES)
+static uint8_t          *s_fb1;     /**< PSRAM 局部渲染缓冲 1 */
+static uint8_t          *s_fb2;     /**< PSRAM 局部渲染缓冲 2（双缓冲） */
+static uint8_t          *s_fb_full; /**< PSRAM 整屏合成缓冲（每次整屏传输的来源） */
+static volatile bool     s_full_dirty; /**< 整屏合成缓冲是否有未发送的更新 */
+static lv_display_t     *s_disp;    /**< LVGL 显示对象 */
+static lv_indev_t       *s_indev;   /**< LVGL 输入设备（触摸） */
 
-static uint16_t *s_lvgl_draw_buf1 = NULL;
-static uint16_t *s_lvgl_draw_buf2 = NULL;
+/**
+ * @brief LVGL 时基回调
+ *
+ * @details
+ * 传入参数：无
+ * 做哪些处理：返回开机以来的毫秒数。
+ * 返回哪些值：毫秒计数
+ */
+static uint32_t tick_get_cb(void) {
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+/**
+ * @brief 刷屏回调
+ *
+ * @details
+ * 传入参数：
+ *   - disp: [in] 显示对象
+ *   - area: [in] 本次刷新的区域
+ *   - px_map: [in] RGB565 像素数据
+ * 做哪些处理：按 SPI 发送序做字节交换后交给 display_hal_flush()。
+ *            面板控制器的数据线是 SPI，字节序与 LVGL 的 RGB565 相反，
+ *            漏掉这一步会得到蓝红互换甚至花屏。
+ * 返回哪些值：无
+ */
+static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map) {
+    const uint32_t w = (uint32_t)lv_area_get_width(area);
+    const uint32_t h = (uint32_t)lv_area_get_height(area);
+
+    lv_draw_rgb565_swap(px_map, w * h);
+
+    /* 把这块区域拷进整屏合成缓冲。真正的面板传输在 lvgl_adapter_tick() 里
+       一次性完成——面板只接受整屏窗口。 */
+    for (uint32_t row = 0; row < h; row++) {
+        uint8_t *dst = s_fb_full + (((uint32_t)area->y1 + row) * BOARD_LCD_WIDTH
+                                    + (uint32_t)area->x1) * sizeof(uint16_t);
+        memcpy(dst, px_map + row * w * sizeof(uint16_t), w * sizeof(uint16_t));
+    }
+    s_full_dirty = true;
+
+    lv_display_flush_ready(disp);
+}
+
+/**
+ * @brief LVGL 输入设备读取回调
+ *
+ * @details
+ * 传入参数：
+ *   - indev: [in] 输入设备
+ *   - data: [out] 坐标与按压状态
+ * 做哪些处理：从触摸 HAL 取一次读数。没有触摸时报告松开。
+ * 返回哪些值：无
+ */
+static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
+    touch_point_t p;
+    if (touch_hal_read(&p) == ESP_OK && p.pressed) {
+        data->point.x = p.x;
+        data->point.y = p.y;
+        data->state = LV_INDEV_STATE_PRESSED;
+    } else {
+        data->state = LV_INDEV_STATE_RELEASED;
+    }
+}
 
 esp_err_t lvgl_adapter_init(void) {
-    ESP_LOGI(TAG, "Initializing LVGL Adapter (Buf: %d×%d px)", BOARD_LCD_WIDTH, LVGL_DRAW_BUF_LINES);
+    if (s_disp != NULL) {
+        return ESP_OK;
+    }
 
-    // 在 PSRAM 中分配双缓冲区
-    // Phase 4 真实接入后替换为：heap_caps_malloc(LVGL_BUF_SIZE * sizeof(uint16_t), MALLOC_CAP_SPIRAM)
-    s_lvgl_draw_buf1 = NULL; // LVGL Stub: 等待 LVGL 库接入
-    s_lvgl_draw_buf2 = NULL;
+    lv_init();
+    lv_tick_set_cb(tick_get_cb);
 
-    /*
-     * 真实 LVGL 初始化代码预留（Phase 4 接入 LVGL 源码后启用）：
-     *
-     * lv_init();
-     *
-     * static lv_disp_draw_buf_t draw_buf;
-     * lv_disp_draw_buf_init(&draw_buf, s_lvgl_draw_buf1, s_lvgl_draw_buf2, LVGL_BUF_SIZE);
-     *
-     * static lv_disp_drv_t disp_drv;
-     * lv_disp_drv_init(&disp_drv);
-     * disp_drv.hor_res = BOARD_LCD_WIDTH;
-     * disp_drv.ver_res = BOARD_LCD_HEIGHT;
-     * disp_drv.flush_cb = lvgl_flush_cb;  // 内部调用 display_hal_flush()
-     * disp_drv.draw_buf = &draw_buf;
-     * lv_disp_drv_register(&disp_drv);
-     */
+    s_fb1     = (uint8_t *)heap_caps_malloc(LVGL_FB_BYTES,  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_fb2     = (uint8_t *)heap_caps_malloc(LVGL_FB_BYTES,  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_fb_full = (uint8_t *)heap_caps_malloc(LVGL_FULL_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_fb1 == NULL || s_fb2 == NULL || s_fb_full == NULL) {
+        ESP_LOGE(TAG, "绘制缓冲分配失败（局部 %u×2 + 整屏 %u 字节）",
+                 (unsigned)LVGL_FB_BYTES, (unsigned)LVGL_FULL_BYTES);
+        heap_caps_free(s_fb1);
+        heap_caps_free(s_fb2);
+        heap_caps_free(s_fb_full);
+        s_fb1 = s_fb2 = s_fb_full = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    memset(s_fb_full, 0, LVGL_FULL_BYTES);
 
-    ESP_LOGI(TAG, "LVGL Adapter initialized (Stub: awaiting LVGL library integration in Phase 4)");
+    s_disp = lv_display_create(BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT);
+    if (s_disp == NULL) {
+        ESP_LOGE(TAG, "LVGL 显示对象创建失败");
+        heap_caps_free(s_fb1);
+        heap_caps_free(s_fb2);
+        heap_caps_free(s_fb_full);
+        s_fb1 = s_fb2 = s_fb_full = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    lv_display_set_color_format(s_disp, LV_COLOR_FORMAT_RGB565);
+    lv_display_set_buffers(s_disp, s_fb1, s_fb2, LVGL_FB_BYTES, LV_DISPLAY_RENDER_MODE_PARTIAL);
+    lv_display_set_flush_cb(s_disp, flush_cb);
+
+    s_indev = lv_indev_create();
+    if (s_indev == NULL) {
+        ESP_LOGE(TAG, "LVGL 输入设备创建失败");
+        return ESP_ERR_NO_MEM;
+    }
+    lv_indev_set_type(s_indev, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(s_indev, touch_read_cb);
+
+    ESP_LOGI(TAG, "LVGL 就绪（%dx%d，局部渲染 + 整屏传输，合成缓冲 %u 字节）",
+             BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT, (unsigned)LVGL_FULL_BYTES);
     return ESP_OK;
 }
 
 void lvgl_adapter_tick(void) {
-    /*
-     * 真实 LVGL Tick 代码预留：
-     * lv_tick_inc(10);
-     * lv_timer_handler();
-     */
+    if (s_disp == NULL) {
+        return;
+    }
+
+    lv_timer_handler();
+
+    /* 本轮里只要有任何区域被更新，就整屏传一次（面板只认整屏窗口）。 */
+    if (s_full_dirty) {
+        s_full_dirty = false;
+        const display_area_t full = {
+            .x1 = 0,
+            .y1 = 0,
+            .x2 = BOARD_LCD_WIDTH - 1,
+            .y2 = BOARD_LCD_HEIGHT - 1,
+        };
+        esp_err_t err = display_hal_flush(&full, (const uint16_t *)s_fb_full);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "整屏传输失败: %s", esp_err_to_name(err));
+        }    }
 }

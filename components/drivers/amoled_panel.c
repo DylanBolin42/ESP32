@@ -25,8 +25,9 @@ static const char *TAG = "AMOLED_DRV";
 /** 显示屏挂在哪条 SPI 总线上。SPI2 是通用的外设总线，SPI0/1 被 flash 占用。 */
 #define LCD_HOST                SPI2_HOST
 
-/** 单次 DMA 传输上限。按 80 行像素算，既够大又有界，避免吃掉整片内部 RAM。 */
-#define LCD_MAX_TRANSFER_BYTES  (BOARD_LCD_WIDTH * 80 * sizeof(uint16_t))
+/** 单次 DMA 传输上限。整屏一次传完：之前按 80 行分块，330 KB 会被拆成 6 笔，
+ *  每笔都有排队与中断开销，实测整屏刷新 25 ms，远高于理论值。 */
+#define LCD_MAX_TRANSFER_BYTES  (BOARD_LCD_WIDTH * BOARD_LCD_HEIGHT * sizeof(uint16_t))
 
 /** 控制器亮度命令，参数 1 字节，取值 0x00-0xFF。 */
 #define LCD_CMD_BRIGHTNESS      0x51
@@ -122,7 +123,7 @@ esp_err_t amoled_panel_init(void) {
         .cs_gpio_num       = BOARD_LCD_CS_PIN,
         .dc_gpio_num       = -1,
         .spi_mode          = 0,
-        .pclk_hz           = 40 * 1000 * 1000,
+        .pclk_hz           = 80 * 1000 * 1000,
         .trans_queue_depth = 1,
         .lcd_cmd_bits      = 32,
         .lcd_param_bits    = 8,

@@ -29,6 +29,7 @@
 #include "ctap2/ctaphid.h"
 
 #include "hal_layer/button_hal.h"
+#include "services/UIService.h"
 
 #include "mkek/mkek.h"
 
@@ -67,33 +68,100 @@ _Static_assert(MKEK_LEN == CTAP2_MASTER_KEY_LEN,
  *   - CTAP2_UP_DENIED: 长按
  *   - CTAP2_UP_TIMEOUT: 超时未按下
  */
-static ctap2_up_result_t glue_user_presence(uint32_t timeout_ms) {
+/**
+ * @brief 把 CBOR 来的原始字节净化成可显示的 ASCII
+ *
+ * @details
+ * 传入参数：
+ *   - src / len: [in] 原始字节（不保证 NUL 结尾，也不保证合法 UTF-8）
+ *   - dst / cap: [out] 输出缓冲及容量
+ *   - truncated: [out] 是否因容量不足被截断
+ * 做哪些处理：不可打印字符替换为 '?'，末尾补 NUL。
+ *            截断必须可见——界面会据此加 "..."，不能让用户以为看到的是全名。
+ * 返回哪些值：无
+ */
+static void sanitize_to_ascii(const uint8_t *src, size_t len, char *dst, size_t cap,
+                              bool *truncated) {
+    size_t n = 0;
+    if (src != NULL) {
+        for (size_t i = 0; i < len && n + 1 < cap; i++) {
+            const uint8_t c = src[i];
+            dst[n++] = (c >= 0x20 && c <= 0x7E) ? (char)c : '?';
+        }
+    }
+    dst[n] = '\0';
+    *truncated = (len > n);
+}
+
+/**
+ * @brief 用户到场确认回调的实现
+ *
+ * @details
+ * 传入参数：
+ *   - req: [in] 请求上下文（操作类型、rpId、用户名、超时）
+ * 做哪些处理：
+ *   1. 把请求净化后交给 UIService 显示确认弹窗（只置标志，不碰 lv_*）；
+ *   2. 轮询按键、主机撤销、以及界面写入的决定，直到有结果；
+ *   3. 结束时关闭弹窗。
+ * 返回哪些值：
+ *   - CTAP2_UP_CONFIRMED: 短按或界面确认
+ *   - CTAP2_UP_DENIED: 长按或界面拒绝
+ *   - CTAP2_UP_TIMEOUT: 超时未按下
+ *   - CTAP2_UP_CANCELLED: 主机撤销
+ */
+static ctap2_up_result_t glue_user_presence(const ctap2_up_request_t *req) {
+    const uint32_t timeout_ms = req->timeout_ms;
+
+    ui_security_prompt_t ui = {0};
+    ui.op = (req->op == CTAP2_UP_OP_MAKE_CREDENTIAL)
+                ? UI_SECURITY_OP_MAKE_CREDENTIAL
+                : UI_SECURITY_OP_GET_ASSERTION;
+    sanitize_to_ascii(req->rp_id, req->rp_id_len, ui.rp_id, sizeof(ui.rp_id),
+                      &ui.rp_id_truncated);
+    bool user_truncated = false;
+    if (req->user_name != NULL && req->user_name_len > 0) {
+        sanitize_to_ascii(req->user_name, req->user_name_len, ui.user_name,
+                          sizeof(ui.user_name), &user_truncated);
+        ui.has_user_name = true;
+    }
+    ui.timeout_ms = timeout_ms;
+    (void)user_truncated;
+
+    /* 显示失败不得让确认流程失效（spec 7.2）：弹窗起不来时 BOOT 键照常工作。 */
+    if (ui_service_security_prompt_show(&ui) != ESP_OK) {
+        ESP_LOGW(TAG, "安全弹窗请求失败，本次仅依靠 BOOT 键确认");
+    }
+
+    ctap2_up_result_t result = CTAP2_UP_TIMEOUT;
     uint32_t waited = 0;
 
-    /* 阶段一：等待按下。
-       循环里同时盯主机的撤销：用户一点浏览器上的"取消"，主机就发
-       CTAPHID_CANCEL，CTAPHID 任务把它记进标志位。若不理会，用户会看着一个
-       已经取消的对话框再等满 30 秒，随后浏览器报的是超时——把"用户主动取消"
-       说成"设备没反应"，是错误归因。 */
+    /* 阶段一：等待按下。同时盯三件事：界面写入的决定、主机撤销、按键。 */
     while (waited < timeout_ms) {
+        const ui_security_decision_t d = ui_service_security_prompt_take_decision();
+        if (d == UI_SECURITY_DECISION_CONFIRM) { result = CTAP2_UP_CONFIRMED; goto done; }
+        if (d == UI_SECURITY_DECISION_DENY)    { result = CTAP2_UP_DENIED;    goto done; }
+
         if (button_hal_is_pressed(BUTTON_BOOT)) {
             break;
         }
         if (ctaphid_cancel_requested()) {
             ESP_LOGI(TAG, "主机已撤销本次请求");
-            return CTAP2_UP_CANCELLED;
+            result = CTAP2_UP_CANCELLED;
+            goto done;
         }
         vTaskDelay(pdMS_TO_TICKS(UP_POLL_MS));
         waited += UP_POLL_MS;
     }
 
     if (ctaphid_cancel_requested()) {
-        return CTAP2_UP_CANCELLED;
+        result = CTAP2_UP_CANCELLED;
+        goto done;
     }
 
     if (!button_hal_is_pressed(BUTTON_BOOT)) {
         ESP_LOGW(TAG, "用户到场超时（等待 %u ms 未见按键）", (unsigned)timeout_ms);
-        return CTAP2_UP_TIMEOUT;
+        result = CTAP2_UP_TIMEOUT;
+        goto done;
     }
 
     /* 阶段二：等待松开，同时判断是否长按 */
@@ -106,12 +174,25 @@ static ctap2_up_result_t glue_user_presence(uint32_t timeout_ms) {
         held += UP_POLL_MS;
         if (!button_hal_is_pressed(BUTTON_BOOT)) {
             ESP_LOGI(TAG, "用户确认（按住 %u ms）", (unsigned)held);
-            return CTAP2_UP_CONFIRMED;
+            result = CTAP2_UP_CONFIRMED;
+            goto done;
         }
     }
 
     ESP_LOGW(TAG, "用户拒绝（按住超过 %d ms）", UP_DENY_HOLD_MS);
-    return CTAP2_UP_DENIED;
+    result = CTAP2_UP_DENIED;
+
+done:
+    ui_service_security_prompt_dismiss();
+    /* 结果反馈：确认 → 绿色对勾；用户拒绝 → 灰色拒绝手势。
+       超时/主机撤销不显示结果——那两种情况下用户没有作出决定，
+       显示 REJECTED 会把"没反应"错误归因成"用户拒绝"。 */
+    if (result == CTAP2_UP_CONFIRMED) {
+        ui_service_show_security_result(UI_RESULT_SUCCEED);
+    } else if (result == CTAP2_UP_DENIED) {
+        ui_service_show_security_result(UI_RESULT_REJECTED);
+    }
+    return result;
 }
 
 /* ========================================================================= */
