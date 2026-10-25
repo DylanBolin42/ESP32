@@ -4,6 +4,7 @@
  */
 
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_task_wdt.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -43,6 +44,12 @@ extern "C" void app_main(void) {
 #endif
 
     ESP_LOGI(TAG, "========== ESP32-S3 Desktop Terminal Booting ==========");
+
+    /* PSRAM 初始化发生在 app_main 之前，日志缓冲抓不到它，所以在这里报告结果。
+       为 0 说明 PSRAM 没起来（模式配错时通常根本走不到这里，而是启动循环）。 */
+    ESP_LOGI(TAG, "外部 PSRAM: 总 %u 字节，可用 %u 字节",
+             (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
     if (board_init()        != ESP_OK) { ESP_LOGE(TAG, "BSP init failed!");       return; }
     if (event_bus_init()    != ESP_OK) { ESP_LOGE(TAG, "EventBus init failed!");  return; }
