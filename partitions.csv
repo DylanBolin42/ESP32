@@ -10,9 +10,12 @@
 #
 # nvs 的偏移与默认分区表保持一致（0x9000），这样刷入新分区表不会丢主密钥。
 #
+# app 分区给到 4 MB：接入 LVGL 与内置 CJK 字体后固件已超过 1 MB，
+# 原 1 MB 分区放不下。16 MB 的 flash 仍有大量余量。
+#
 # Name,     Type, SubType,  Offset,   Size,     Flags
 nvs,        data, nvs,      0x9000,   0x6000,
 phy_init,   data, phy,      0xf000,   0x1000,
-factory,    app,  factory,  0x10000,  0x100000,
-ctaplog,    data, 0x40,     0x110000, 0x10000,
-coredump,   data, coredump, 0x120000, 0x10000,
+factory,    app,  factory,  0x10000,  0x400000,
+ctaplog,    data, 0x40,     0x410000, 0x10000,
+coredump,   data, coredump, 0x420000, 0x10000,

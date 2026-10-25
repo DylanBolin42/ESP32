@@ -186,10 +186,13 @@ typedef struct {
     size_t         rp_id_len;
     const uint8_t *user_id;
     size_t         user_id_len;
+    const uint8_t *user_name;       /**< user.name，可显示给用户 */
+    size_t         user_name_len;
 
     bool           has_client_data_hash;
     bool           has_rp_id;
     bool           has_user_id;
+    bool           has_user_name;
     bool           has_params;
     bool           es256_ok;        /**< pubKeyCredParams 中含 ES256 */
 
@@ -244,8 +247,14 @@ static uint8_t mc_parse_user(cbor_dec_t *d, mc_params_t *p) {
             if (cbor_peek(d) != CBOR_T_BSTR) return CTAP2_ERR_CBOR_UNEXPECTED_TYPE;
             if (!cbor_read_bstr(d, &p->user_id, &p->user_id_len)) return CTAP2_ERR_INVALID_CBOR;
             p->has_user_id = true;
+        } else if (tstr_eq(k, klen, "name")) {
+            /* user.name 是要显示给用户看的账号名；非文本则按结构非法处理，
+               不做"尽力而为"的猜测。 */
+            if (cbor_peek(d) != CBOR_T_TSTR) return CTAP2_ERR_CBOR_UNEXPECTED_TYPE;
+            if (!cbor_read_tstr(d, &p->user_name, &p->user_name_len)) return CTAP2_ERR_INVALID_CBOR;
+            p->has_user_name = true;
         } else {
-            /* name / displayName / icon */
+            /* displayName / icon */
             if (!cbor_skip(d)) return CTAP2_ERR_INVALID_CBOR;
         }
     }
@@ -691,7 +700,15 @@ static uint8_t ctap2_cmd_make_credential(const uint8_t *body, size_t body_len,
     }
 
     ESP_LOGI(TAG, "等待用户确认（BOOT 键），最长 %d ms", CTAP2_UP_TIMEOUT_MS);
-    st = up_result_to_status(s_up_fn(CTAP2_UP_TIMEOUT_MS));
+    const ctap2_up_request_t up_req = {
+        .op           = CTAP2_UP_OP_MAKE_CREDENTIAL,
+        .rp_id        = p.rp_id,
+        .rp_id_len    = p.rp_id_len,
+        .user_name    = p.has_user_name ? p.user_name : NULL,
+        .user_name_len = p.has_user_name ? p.user_name_len : 0,
+        .timeout_ms   = CTAP2_UP_TIMEOUT_MS,
+    };
+    st = up_result_to_status(s_up_fn(&up_req));
     if (st != CTAP2_OK) {
         memset(mkek, 0, sizeof(mkek));
         ESP_LOGW(TAG, "用户未确认，状态码 0x%02X", st);
@@ -1156,7 +1173,15 @@ static uint8_t ctap2_cmd_get_assertion(const uint8_t *body, size_t body_len,
     }
 
     ESP_LOGI(TAG, "等待用户确认（BOOT 键），最长 %d ms", CTAP2_UP_TIMEOUT_MS);
-    st = up_result_to_status(s_up_fn(CTAP2_UP_TIMEOUT_MS));
+    const ctap2_up_request_t up_req = {
+        .op            = CTAP2_UP_OP_GET_ASSERTION,
+        .rp_id         = p.rp_id,
+        .rp_id_len     = p.rp_id_len,
+        .user_name     = NULL,      /* GetAssertion 的请求里没有用户名 */
+        .user_name_len = 0,
+        .timeout_ms    = CTAP2_UP_TIMEOUT_MS,
+    };
+    st = up_result_to_status(s_up_fn(&up_req));
     if (st != CTAP2_OK) {
         memset(priv, 0, sizeof(priv));
         ESP_LOGW(TAG, "用户未确认，状态码 0x%02X", st);

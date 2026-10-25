@@ -12,6 +12,7 @@
 #include "event_bus.h"
 #include "hal_layer/hal.h"
 #include "lvgl_adapter.h"
+#include "services/ui_prompt.h"
 #include "esp_log.h"
 
 static const char *TAG = "SERVICES";
@@ -19,8 +20,6 @@ static const char *TAG = "SERVICES";
 /* ========================================================================= */
 /*                          内部状态变量                                     */
 /* ========================================================================= */
-static bool s_security_modal_visible   = false;
-
 /* ========================================================================= */
 /*                          UIService 实现                                   */
 /* ========================================================================= */
@@ -46,15 +45,9 @@ esp_err_t ui_service_init(void) {
         return ret;
     }
 
-    // 显示 bring-up：LVGL 尚未接入，先用整屏纯红证明 QSPI 通路与面板初始化成功。
-    // 看不到红色说明面板初始化或引脚不对，而不是"UI 还没写"。
-    esp_err_t fill_ret = display_hal_fill(0xF800);
-    if (fill_ret != ESP_OK) {
-        // 显示只是附属功能，失败不应阻止认证器等核心功能启动
-        ESP_LOGE(TAG, "[UIService] 显示 bring-up 填充失败: %s", esp_err_to_name(fill_ret));
-    } else {
-        ESP_LOGI(TAG, "[UIService] 显示 bring-up：整屏已填充红色");
-    }
+    // 建立空闲底屏（黑）。没有弹窗时屏幕保持这个状态，而不是黑得与"没开机"无从区分。
+    ui_prompt_init();
+
 
     // 通过 EventBus 订阅全局通知发布事件
     event_bus_subscribe(EVENT_NOTIFICATION_POSTED, ui_on_notification_event, NULL);
@@ -65,6 +58,7 @@ esp_err_t ui_service_init(void) {
 
 esp_err_t ui_service_update(void) {
     lvgl_adapter_tick();
+    ui_prompt_update();
     return ESP_OK;
 }
 
@@ -73,22 +67,6 @@ esp_err_t ui_service_show_toast(const char *title, const char *message,
     if (!title || !message) return ESP_ERR_INVALID_ARG;
     const char *pos_str = (pos == UI_TOAST_POS_TOP) ? "TOP" : "BOTTOM";
     ESP_LOGI(TAG, "[UIService] TOAST [%s] (%s, %ldms): %s", title, pos_str, (long)duration_ms, message);
-    return ESP_OK;
-}
-
-esp_err_t ui_service_show_security_modal(const char *prompt, uint32_t timeout_ms) {
-    if (!prompt) return ESP_ERR_INVALID_ARG;
-    s_security_modal_visible = true;
-    ESP_LOGI(TAG, "[UIService] SECURITY MODAL shown: '%s' (timeout: %ldms, press BOOT key to confirm)",
-             prompt, (long)timeout_ms);
-    return ESP_OK;
-}
-
-esp_err_t ui_service_dismiss_security_modal(void) {
-    if (s_security_modal_visible) {
-        s_security_modal_visible = false;
-        ESP_LOGI(TAG, "[UIService] Security modal dismissed");
-    }
     return ESP_OK;
 }
 
