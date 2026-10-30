@@ -10,7 +10,7 @@
 static const char *TAG = "BATTERY_HAL";
 
 esp_err_t battery_hal_init(void) {
-    ESP_LOGI(TAG, "Initializing Battery HAL...");
+    ESP_LOGI(TAG, "正在初始化电池 HAL...");
     return ESP_OK;
 }
 

@@ -10,7 +10,7 @@
 static const char *TAG = "AUDIO_HAL";
 
 esp_err_t audio_hal_init(void) {
-    ESP_LOGI(TAG, "Initializing Audio HAL...");
+    ESP_LOGI(TAG, "正在初始化音频 HAL...");
     return es8311_init();
 }
 

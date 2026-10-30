@@ -19,7 +19,7 @@ i2c_master_bus_handle_t board_i2c_bus(void) {
 }
 
 esp_err_t board_init(void) {
-    ESP_LOGI(TAG, "========== Initializing Board BSP (Waveshare ESP32-S3-Touch-AMOLED-1.8) ==========");
+    ESP_LOGI(TAG, "========== 正在初始化板级 BSP（Waveshare ESP32-S3-Touch-AMOLED-1.8） ==========");
 
     // Step 1: 初始化全局共享 I2C0 主总线
     i2c_master_bus_config_t i2c_bus_config = {
@@ -33,7 +33,7 @@ esp_err_t board_init(void) {
         }
     };
 
-    ESP_LOGI(TAG, "Initializing I2C Master Bus on SDA: GPIO %d, SCL: GPIO %d", BOARD_I2C_SDA_PIN, BOARD_I2C_SCL_PIN);
+    ESP_LOGI(TAG, "正在初始化 I2C 主总线，SDA: GPIO %d，SCL: GPIO %d", BOARD_I2C_SDA_PIN, BOARD_I2C_SCL_PIN);
     // 挂载总线。此前这里只有一句 (void)s_i2c_bus_handle，总线从未真正建立，
     // 后面所有挂在 I2C 上的初始化都等于没有接线。
     esp_err_t i2c_ret = i2c_new_master_bus(&i2c_bus_config, &s_i2c_bus_handle);
@@ -44,21 +44,21 @@ esp_err_t board_init(void) {
 
     // Step 2: 初始化 AXP2101 PMIC 并开启板载 3.3V 电源轨
     if (axp2101_init() != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to initialize AXP2101 PMIC!");
+        ESP_LOGE(TAG, "AXP2101 PMIC 初始化失败！");
         return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "Board BSP Initialization Completed Successfully.");
+    ESP_LOGI(TAG, "板级 BSP 初始化完成。");
     return ESP_OK;
 }
 
 esp_err_t board_deinit(void) {
-    ESP_LOGI(TAG, "Board BSP Deinitialized");
+    ESP_LOGI(TAG, "板级 BSP 已反初始化");
     return ESP_OK;
 }
 
 esp_err_t board_sleep(board_sleep_mode_t mode) {
-    ESP_LOGI(TAG, "Board entering sleep mode: %d", (int)mode);
+    ESP_LOGI(TAG, "板级进入休眠模式: %d", (int)mode);
     if (mode == BOARD_SLEEP_DEEP) {
         // 关闭 PMIC 外设电源轨以节能
         axp2101_set_power_rail(1, 0, false);
@@ -67,6 +67,6 @@ esp_err_t board_sleep(board_sleep_mode_t mode) {
 }
 
 void board_restart(void) {
-    ESP_LOGW(TAG, "Board restarting system...");
+    ESP_LOGW(TAG, "板级正在重启系统...");
     esp_restart();
 }

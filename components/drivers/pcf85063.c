@@ -10,7 +10,7 @@
 static const char *TAG = "PCF85063_DRV";
 
 esp_err_t pcf85063_init(void) {
-    ESP_LOGI(TAG, "PCF85063 RTC Initializing on I2C Addr 0x%02X...", PCF85063_I2C_ADDR);
+    ESP_LOGI(TAG, "PCF85063 RTC 正在初始化，I2C 地址 0x%02X...", PCF85063_I2C_ADDR);
     return ESP_OK;
 }
 
@@ -27,7 +27,7 @@ esp_err_t pcf85063_read_time(rtc_time_t *time) {
 
 esp_err_t pcf85063_write_time(const rtc_time_t *time) {
     if (!time) return ESP_ERR_INVALID_ARG;
-    ESP_LOGI(TAG, "RTC Time Updated (Stub): %04d-%02d-%02d %02d:%02d:%02d",
+    ESP_LOGI(TAG, "RTC 时间已更新（桩）：%04d-%02d-%02d %02d:%02d:%02d",
              time->year, time->month, time->day, time->hour, time->minute, time->second);
     return ESP_OK;
 }

@@ -10,7 +10,7 @@
 static const char *TAG = "DISPLAY_HAL";
 
 esp_err_t display_hal_init(void) {
-    ESP_LOGI(TAG, "Initializing Display HAL...");
+    ESP_LOGI(TAG, "正在初始化显示 HAL...");
     return amoled_panel_init();
 }
 

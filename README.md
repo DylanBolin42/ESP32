@@ -6,22 +6,34 @@
 
 ## 1. 硬件平台与管脚定义 (Hardware Pinout)
 
-* **芯片**: ESP32-S3R8 (双核 LX7, 8MB PSRAM, 16MB Flash, USB OTG)
-* **电源管理 (PMIC)**: AXP2101 (I2C 0x34)
-* **外部 RTC**: PCF85063 (I2C 0x51)
-* **音频 Codec**: ES8311 (I2C 0x18 + I2S)
-* **显示屏**: 1.8 吋 AMOLED (368x448 像素, SH8601 QSPI 控制器)
+* **芯片**: ESP32-S3R8 (双核 LX7, 8MB PSRAM 已按 Octal 80MHz 启用, 16MB Flash, USB OTG)
+* **显示屏**: 1.8 吋 AMOLED (368x448 像素, **CO5300** QSPI 控制器——不是 SH8601)
+* **触摸**: FT3168 (I2C `0x38`, 中断接 GPIO 21)；供电与复位受 TCA9554 的 0/1/2 脚控制
+* **IO 扩展器**: TCA9554 (I2C `0x20`)
+* **电源管理 (PMIC)**: AXP2101 (I2C `0x34`)
+* **外部 RTC**: PCF85063 (I2C `0x51`)
+* **音频 Codec**: ES8311 (I2C `0x18` + I2S)
+* **六轴 IMU**: QMI8658 (I2C `0x6B`, 暂未接入)
 
 ### 引脚映射表 (Pinout Table)
 
+下表是**实机核对后**的结果，权威来源是 `components/board/include/board_config.h`（唯一允许写引脚的地方）：
+
 | 功能板块 | 总线 / 引脚类型 | GPIO 引脚定义 | 从机地址 / 备注 |
 | :--- | :--- | :--- | :--- |
-| **I2C 主总线** | I2C0 | `SDA: GPIO 3`, `SCL: GPIO 4` | 400kHz, 挂载 AXP2101, PCF85063, ES8311 |
-| **AXP2101 PMIC** | I2C0 | `IRQ: GPIO 21` | 地址 `0x34`，控制 ALDO1 (3.3V), BLDO1 (屏供电) |
-| **PCF85063 RTC** | I2C0 | `INT: GPIO 14` | 地址 `0x51`，BCD 实时时钟 |
-| **ES8311 Audio** | I2C0 + I2S0 | `MCLK: 16`, `BCLK: 9`, `LRCK: 10`, `DOUT: 11`, `DIN: 12`, `PA_EN: 46` | 地址 `0x18`，DAC/ADC 增益控制与功放开关 |
-| **AMOLED 显示屏**| QSPI 总线 | `CS: 9`, `PCLK: 10`, `D0: 11`, `D1: 12`, `D2: 13`, `D3: 14`, `RST: 21` | 368x448 像素，DMA 刷写 |
-| **板载物理按键** | GPIO / Interrupt | `BOOT: GPIO 0`, `Power: AXP2101 IRQ` | 低电平触发 |
+| **I2C 主总线** | I2C0 | `SDA: GPIO 15`, `SCL: GPIO 14` | 400 kHz，下列 I2C 器件共用 |
+| **AXP2101 PMIC** | I2C0 | 无 GPIO 中断线接入 | 地址 `0x34`，控制屏与触摸供电 |
+| **PCF85063 RTC** | I2C0 | — | 地址 `0x51`，BCD 实时时钟 |
+| **ES8311 Audio** | I2C0 + I2S0 | `MCLK: 16`, `BCLK: 9`, `LRCK: 45`, `DOUT: 10`, `DIN: 8`, `PA_EN: 46` | 地址 `0x18`，DAC/ADC 与功放开关 |
+| **TCA9554 扩展器** | I2C0 | — | 地址 `0x20`，0/1/2 脚输出控制触摸与显示的供电/复位 |
+| **FT3168 触摸** | I2C0 + GPIO | `INT: GPIO 21` | 地址 `0x38`；**必须先由 TCA9554 上电**，否则整颗芯片在 I2C 上完全不应答 |
+| **QMI8658 IMU** | I2C0 | — | 地址 `0x6B` |
+| **AMOLED 显示屏** | QSPI | `CS: 12`, `PCLK: 11`, `D0: 4`, `D1: 5`, `D2: 6`, `D3: 7` | 368x448，无独立 RST 引脚，初始化走软件复位 |
+| **板载 BOOT 按键** | GPIO | `BOOT: GPIO 0` | 低电平有效；用户到场确认的输入 |
+
+> **历史教训**：本表此前把 GPIO 9–12 同时定义为 QSPI 与 I2S（物理上不可能），
+> 还把面板 RST 写成 GPIO 21（与触摸中断冲突）。照资料抄表会一直点不亮屏，
+> 以实机点亮 + I2C 扫描为准。
 
 ---
 
@@ -70,15 +82,15 @@ firmware/
 └── components/
     ├── board/                      # [C/C++] BSP 板级硬件、I2C 总线初始化与低功耗控制
     │   └── include/board_config.h  # 板级全局硬件引脚映射配置
-    ├── drivers/                    # [C] 芯片底层驱动 (axp2101, pcf85063, es8311, amoled_panel)
+    ├── drivers/                    # [C] 芯片底层驱动 (axp2101, pcf85063, es8311, amoled_panel/CO5300, tca9554, touch_panel/FT3168)
     ├── hal_layer/                  # [C] 统一外设 HAL 接口与 Driver 对接缝合
     ├── ctap2/                      # [C] FIDO2/CTAP2.1 协议核心、CBOR 编解码、CTAPHID 传输
     ├── mkek/                       # [C] 设备主密钥：纯策略层 + eFuse/HMAC 后端层
     ├── event_bus/                  # [C/C++] 全局统一事件发布/订阅中心 (Pub/Sub)
-    ├── services/                   # [C++] 业务服务层 (UIService, NotificationService 等)
+    ├── services/                   # [C++] 业务服务层 (UIService, NotificationService 等) 与界面实现 ui_prompt.c
     ├── app_framework/              # [C++] App 纯虚基类与 AppManager 生命周期调度器
-    ├── apps/                       # [C++] 独立业务 App (ClockApp, AIClientApp, LinuxMonitorApp)
-    └── third_party/                # 第三方库隔离区（当前只有本项目自己的 adapter 与桩，见该目录 README）
+    ├── apps/                       # [C++] 独立业务 App (ClockApp, AIClientApp, LinuxMonitorApp，目前均为占位桩)
+    └── third_party/                # 第三方库隔离区：lvgl_adapter.c 把 LVGL 桥接到 display_hal；LVGL 本体由组件管理器拉取
 ```
 
 ---
@@ -117,20 +129,25 @@ MKEK = HMAC-SHA256(eFuse BLOCK_KEY5, "ctap2-mkek-v1")
 
 ---
 
-## 6. UI 框架设计与 LVGL 隔离规范 (Phase 4)
+## 6. UI 框架设计与 LVGL 隔离规范
 
 ### UI 访问规则
 * **业务 App 严禁** 直接 `#include "lvgl.h"` 或调用任何 `lv_*` 原生函数。
-* 所有图形操作必须通过 `UIService` 提供的抽象接口进行，例如：
-  - `ui_service_create_app_canvas(app_name)` — 申请 App 专属绘制区域
+* 所有图形操作必须通过 `UIService` 提供的抽象接口进行：
+  - `ui_service_create_app_canvas(app_name)` / `ui_service_destroy_app_canvas(canvas)` — App 画布生命周期
   - `ui_service_show_toast(title, message, ms, pos)` — 弹出 Toast 通知条
-  - `ui_service_show_security_modal(prompt, timeout_ms)` — 弹出安全确认模态弹窗
+  - `ui_service_security_prompt_show(&p)` / `ui_service_security_prompt_dismiss()` — 安全确认弹窗（**只置标志，真正的界面创建在主任务里做，因此可从任意任务调用**）
+  - `ui_service_show_security_result(result)` — 结果反馈（`SUCCEED` / `REJECTED` / `FAILED` 三态）
+  - `ui_service_security_prompt_resolve(d)` / `ui_service_security_prompt_take_decision()` — 用户决定的共用结果槽
+
+> 今天唯一往这个槽里写决定的是 `main/ctap2_glue.c` 轮询 BOOT 键。
+> 触摸按钮要做的事情就是调用 `_resolve()`，不需要改弹窗本身。
 
 ### LVGL 隔离分层
 ```text
 [App Layer]
     ↓ 只持有 ui_canvas_handle_t 句柄
-[UIService (services/)]      ← LVGL 的唯一调用者
+[UIService (services/)]      ← LVGL 的唯一调用者（ui_prompt.c 画弹窗/结果/空闲画面）
     ↓ 调用 lvgl_adapter.h
 [third_party/lvgl_adapter]   ← LVGL 与 display_hal 桥接适配器
     ↓ 调用 display_hal_flush()
@@ -139,7 +156,32 @@ MKEK = HMAC-SHA256(eFuse BLOCK_KEY5, "ctap2-mkek-v1")
 [Driver Layer (AMOLED CO5300)]
 ```
 
-### LVGL 接入方式
-1. 将 LVGL 库放置于 `components/third_party/lvgl/`（Git Submodule 或 IDF Component Manager）
-2. 在 `lvgl_adapter.c` 中取消注释预留的真实 LVGL 初始化代码
-3. 无需修改任何 `services/`、`apps/`、`app_framework/` 代码
+### LVGL 接入方式与刷新策略
+LVGL **9.6** 由 IDF 组件管理器引入（`components/services/idf_component.yml` 里的
+`lvgl/lvgl: ^9.6.0`），源码不在本仓库里 vendor。
+
+刷新策略是**局部渲染 + 整屏传输**：
+
+1. LVGL 按脏区域渲染进两块 40 行的 PSRAM 双缓冲（`LV_DISPLAY_RENDER_MODE_PARTIAL`）；
+2. `flush_cb` 做 `lv_draw_rgb565_swap()` 字节交换后，把该区域拼进一张整屏 PSRAM 合成缓冲；
+3. 主循环每轮只要合成缓冲被改过，就**整屏**传一次。
+
+为什么不用局部窗口传输：本面板实测对任意小窗口的刷新会出毛边锯齿，整屏窗口稳定。
+代价是每帧一次 368×448×2 = 322 KB 的传输，80 MHz QSPI 下约 14.7 ms，实测约 50 fps。
+
+> **字体坑**：`lv_font_conv` 默认输出压缩格式，而 `LV_USE_FONT_COMPRESSED` 默认是关的，
+> 后果是字形被静默画成空白（不报错）。生成字体一律加 `--no-compress`。
+
+---
+
+## 7. 分区表 (partitions.csv)
+
+16 MB flash，除 IDF 默认的三块之外多给两块，都是为了**出问题时还能看见发生了什么**：
+
+| 分区 | 偏移 | 大小 | 用途 |
+| :--- | :--- | :--- | :--- |
+| `nvs` | `0x9000` | 24 KB | 与默认分区表同偏移，换表不丢数据 |
+| `phy_init` | `0xF000` | 4 KB | 射频校准 |
+| `factory` | `0x10000` | **4 MB** | 应用；接入 LVGL 后固件已超过 1 MB，原 1 MB 分区放不下 |
+| `ctaplog` | `0x410000` | 64 KB | 日志镜像，USB 起不来时可脱离设备读出 |
+| `coredump` | `0x420000` | 64 KB | panic 现场，事后 `idf.py coredump-info` 解调用栈 |

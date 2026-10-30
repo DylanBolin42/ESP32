@@ -10,7 +10,7 @@
 static const char *TAG = "TOUCH_HAL";
 
 esp_err_t touch_hal_init(void) {
-    ESP_LOGI(TAG, "Initializing Touch HAL...");
+    ESP_LOGI(TAG, "正在初始化触摸 HAL...");
     return touch_panel_init();
 }
 

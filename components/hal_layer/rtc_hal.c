@@ -10,7 +10,7 @@
 static const char *TAG = "RTC_HAL";
 
 esp_err_t rtc_hal_init(void) {
-    ESP_LOGI(TAG, "Initializing RTC HAL...");
+    ESP_LOGI(TAG, "正在初始化 RTC HAL...");
     return pcf85063_init();
 }
 

@@ -4,7 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-ESP-IDF firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.8** desktop terminal (ESP32-S3R8, 8 MB PSRAM, 16 MB flash, 368×448 AMOLED, AXP2101 PMIC, PCF85063 RTC, ES8311 codec).
+ESP-IDF firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.8** desktop terminal (ESP32-S3R8, 8 MB PSRAM, 16 MB flash, 368×448 AMOLED with a **CO5300** controller, FT3168 touch behind a TCA9554 IO expander, AXP2101 PMIC, PCF85063 RTC, ES8311 codec).
+
+What the device actually does today: it is a **FIDO2 / CTAP2.1 passkey authenticator** over USB HID (`components/ctap2/`, wired to the board by `main/ctap2_glue.c`), with a touchscreen UI that shows the relying party and asks for user presence (`components/services/ui_prompt.c`). The `ClockApp` / `AIClientApp` / `LinuxMonitorApp` names still present in `components/apps/` are placeholders from the original framework scaffolding — they are registered but draw nothing and are never switched to.
 
 All documentation, log strings, and code comments are in **Simplified Chinese**. Match that when adding or editing code — do not switch to English comments.
 
@@ -15,12 +17,17 @@ All documentation, log strings, and code comments are in **Simplified Chinese**.
 Requires ESP-IDF v5.x on `IDF_PATH` (components use `idf_component_register` and the split `esp_driver_i2c` / `esp_driver_gpio` drivers). `idf.py` is not on `PATH` in a bare shell.
 
 ```bash
+export PATH=/usr/bin:$PATH      # 必须先做：否则 ~/.local 下的 py3.12 venv 会盖掉 IDF 自己的 py3.14 venv
 . $IDF_PATH/export.sh
 idf.py set-target esp32s3
 idf.py build
 idf.py -p /dev/ttyACM0 flash monitor   # Ctrl-] to exit monitor
 idf.py menuconfig
 ```
+
+For the USB HID variant, build with `-D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.hid"`. In that mode there is **no serial console**: logs are retrieved over CTAPHID with the vendor log command `0x40` (`components/ctap2/host_test/ctaphid_client.py --log`), from the `ctaplog` flash partition, or from a coredump.
+
+Flashing from `build/`: `python -m esptool --chip esp32s3 -p /dev/ttyACM0 --before no_reset --after watchdog_reset write_flash "@flash_args"`. That requires manually entering download mode first (the board has no RESET button): long-press PWR ~6 s, hold BOOT, tap PWR, release BOOT — then `lsusb | grep 303a` must show `303a:1001` (download mode) rather than `303a:4a01` (application running).
 
 There is **no linter**. Two host test suites exist: `components/mkek/host_test/run.sh` and `components/ctap2/host_test/run.sh`. Firmware verification is otherwise done by flashing and reading logs. Build-time defaults live in `sdkconfig.defaults` (the USB HID variant overlays `sdkconfig.hid`).
 
@@ -66,6 +73,15 @@ Most "add a thing" tasks touch a specific list in addition to the new file:
 
 `usb_hal` is the exception: it **is** implemented (`components/hal_layer/usb_hal.c`), but `usb_hal_init()` is called from the CTAP2 assembly point (`main/ctap2_usb_glue.c:84`), **not** from `hal_init_all()`. The upstream report callback has to be registered before init — the host may start sending reports the instant it enumerates.
 
+Other stubs that still return success while doing nothing visible:
+
+- `ui_service_show_toast()` only logs; no toast is drawn. `EVENT_NOTIFICATION_POSTED` therefore has no on-screen effect (including the boot notification in `main/main.cpp`).
+- `ui_service_create_app_canvas()` / `ui_service_destroy_app_canvas()` only log; no canvas object is created.
+- `ClockApp` / `AIClientApp` / `LinuxMonitorApp` are placeholders that draw nothing, and nothing calls `switchToApp()`. The screen is driven entirely by `ui_prompt.c`.
+- If you write documentation or a boot message, describe what the firmware **does**, not the scaffolding that exists. Saying the device has clock/AI/monitor features when it is a FIDO2 authenticator is a defect, not marketing.
+
+Replacing a stub with a real implementation means updating this list in the same commit.
+
 ## Event bus semantics
 
 `components/event_bus/event_bus.cpp` — `event_bus_publish` dispatches **synchronously on the caller's task**, and it deliberately releases the mutex before invoking callbacks, so a callback may publish or subscribe (`event_bus_subscribe` de-duplicates identical event/callback/ctx triples).
@@ -78,9 +94,15 @@ Business apps must **never** `#include "lvgl.h"` or call `lv_*`. Apps draw only 
 
 - `ui_service_create_app_canvas(app_name)` / `ui_service_destroy_app_canvas(canvas)`
 - `ui_service_show_toast(title, message, ms, pos)`
-- `ui_service_show_security_modal(prompt, timeout_ms)` / `ui_service_dismiss_security_modal()`
+- `ui_service_security_prompt_show(&p)` / `ui_service_security_prompt_dismiss()`
+- `ui_service_show_security_result(result)` — `SUCCEED` / `REJECTED` / `FAILED` are three distinct states; never collapse "user declined" into `FAILED`
+- `ui_service_security_prompt_resolve(d)` / `ui_service_security_prompt_take_decision()` — the shared decision slot
 
-`UIService` is the sole LVGL caller; it bridges to `components/third_party/lvgl_adapter.{h,c}`. **LVGL is not yet vendored into the repo** — `lvgl_adapter` and the `ui_service_*` functions are currently logging stubs, so UI wiring can be developed and tested via logs before the library lands.
+`UIService` is the sole LVGL caller; it bridges to `components/third_party/lvgl_adapter.{h,c}`. LVGL **9.6** is pulled in by the IDF Component Manager (`lvgl/lvgl: ^9.6.0` in `components/services/idf_component.yml`) and is **not** vendored into the repo. The screen is actually driven today: `components/services/ui_prompt.c` draws the idle screen, the security prompt, and the result screens.
+
+Rendering is **partial render into two 40-line PSRAM buffers, then one full-screen transfer** per frame from a separate PSRAM composite buffer. Arbitrary small windows produce torn edges on this panel; a full-screen window is stable (~50 fps, ~14.7 ms per transfer at 80 MHz QSPI). Any `lv_*` call must stay on the main-task `ui_service_update()` path — the prompt API only sets flags so it can be called from the CTAP2 worker task.
+
+`lv_font_conv` output must be generated with `--no-compress`: `LV_USE_FONT_COMPRESSED` is off by default, and compressed glyphs otherwise render as silently blank.
 
 ## App framework
 

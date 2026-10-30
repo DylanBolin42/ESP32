@@ -13,7 +13,7 @@ namespace AppFramework {
 esp_err_t AppManager::registerApp(std::shared_ptr<App> app) {
     if (!app) return ESP_ERR_INVALID_ARG;
     m_apps.push_back(app);
-    ESP_LOGI(TAG, "App registered (Stub): %s", app->getName());
+    ESP_LOGI(TAG, "App 已注册（桩）: %s", app->getName());
     return ESP_OK;
 }
 
@@ -25,21 +25,21 @@ esp_err_t AppManager::switchToApp(const std::string &app_name) {
             }
             m_active_app = app;
             m_active_app->init();
-            ESP_LOGI(TAG, "Switched to App (Stub): %s", app_name.c_str());
+            ESP_LOGI(TAG, "已切换到 App（桩）: %s", app_name.c_str());
             return ESP_OK;
         }
     }
-    ESP_LOGE(TAG, "App not found: %s", app_name.c_str());
+    ESP_LOGE(TAG, "未找到 App: %s", app_name.c_str());
     return ESP_ERR_NOT_FOUND;
 }
 
 esp_err_t AppManager::pauseCurrentApp() {
-    ESP_LOGI(TAG, "Current App Paused (Stub)");
+    ESP_LOGI(TAG, "当前 App 已暂停（桩）");
     return ESP_OK;
 }
 
 esp_err_t AppManager::resumeCurrentApp() {
-    ESP_LOGI(TAG, "Current App Resumed (Stub)");
+    ESP_LOGI(TAG, "当前 App 已恢复（桩）");
     return ESP_OK;
 }
 

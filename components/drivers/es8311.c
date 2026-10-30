@@ -11,7 +11,7 @@
 static const char *TAG = "ES8311_DRV";
 
 esp_err_t es8311_init(void) {
-    ESP_LOGI(TAG, "ES8311 Audio Codec Initializing on I2C Addr 0x%02X...", ES8311_I2C_ADDR);
+    ESP_LOGI(TAG, "ES8311 音频 Codec 正在初始化，I2C 地址 0x%02X...", ES8311_I2C_ADDR);
     // 配置 PA_EN 控制脚
     gpio_config_t io_conf = {};
     io_conf.intr_type = GPIO_INTR_DISABLE;
@@ -27,12 +27,12 @@ esp_err_t es8311_init(void) {
 }
 
 esp_err_t es8311_set_voice_volume(uint8_t volume) {
-    ESP_LOGD(TAG, "ES8311 Volume set to %d%%", volume);
+    ESP_LOGD(TAG, "ES8311 音量设为 %d%%", volume);
     return ESP_OK;
 }
 
 esp_err_t es8311_set_pa_enable(bool enable) {
     gpio_set_level((gpio_num_t)BOARD_PA_EN_PIN, enable ? 1 : 0);
-    ESP_LOGD(TAG, "ES8311 External PA enable = %d", enable);
+    ESP_LOGD(TAG, "ES8311 外部功放使能 = %d", enable);
     return ESP_OK;
 }
