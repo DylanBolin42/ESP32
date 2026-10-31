@@ -14,12 +14,19 @@
  * 调通、最后一步才切 USB"这一策略得以成立的前提。
  *
  * 本轮实现范围（按共识）：
- *   - authenticatorGetInfo          已实现
- *   - authenticatorMakeCredential   已实现（none attestation，仅 ES256）
- *   - authenticatorGetAssertion     已实现（从 allowList 中挑选本设备签发的凭据）
- *   - clientPIN / reset / getNextAssertion / selection  未实现，返回不支持
+ *   - authenticatorGetInfo          已实现（options 里 rk 的取值取决于是否注入存储后端）
+ *   - authenticatorMakeCredential   已实现（none attestation，仅 ES256；
+ *                                   rk=true 走常驻凭据，rk=false 走无状态封装）
+ *   - authenticatorGetAssertion     已实现（allowList 命中，或为空时枚举该 rp 的常驻凭据）
+ *   - authenticatorGetNextAssertion 已实现（配合上一条的可发现凭据枚举）
+ *   - authenticatorReset            已实现（清空常驻凭据，不碰 eFuse / MKEK）
+ *   - clientPIN / selection         未实现，返回不支持
  *   - attestation 采用 none（不需要 AAGUID 证书链）
  *   - 仅 ES256 (COSE alg -7, P-256)
+ *
+ * **两条凭据路径并存**："无状态"把私钥加密后放进 93 字节的凭据 ID 交给平台保管，
+ * "常驻"把私钥加密后留在设备的 NVS 里。前者是既有能力，后者是可发现凭据
+ * （passkey）的前提。两者靠凭据 ID 的长度区分（93 vs 16），互不影响。
  */
 
 #ifndef CTAP2_H
@@ -40,8 +47,8 @@ extern "C" {
 #define CTAP2_CMD_GET_ASSERTION       0x02  /**< authenticatorGetAssertion */
 #define CTAP2_CMD_GET_INFO            0x04  /**< authenticatorGetInfo */
 #define CTAP2_CMD_CLIENT_PIN          0x06  /**< authenticatorClientPIN (未实现) */
-#define CTAP2_CMD_RESET               0x07  /**< authenticatorReset (未实现) */
-#define CTAP2_CMD_GET_NEXT_ASSERTION  0x08  /**< authenticatorGetNextAssertion (未实现) */
+#define CTAP2_CMD_RESET               0x07  /**< authenticatorReset */
+#define CTAP2_CMD_GET_NEXT_ASSERTION  0x08  /**< authenticatorGetNextAssertion */
 #define CTAP2_CMD_SELECTION           0x0B  /**< authenticatorSelection (未实现) */
 
 /* ========================================================================= */
@@ -132,6 +139,22 @@ bool ctap2_init(void);
  */
 uint8_t ctap2_process(const uint8_t *req, size_t req_len,
                       uint8_t *resp, size_t resp_cap, size_t *resp_len);
+
+/**
+ * @brief 作废"待取下一条断言"的状态
+ *
+ * @details
+ * 传入参数：无
+ * 做哪些处理：清空 authenticatorGetNextAssertion 的待取队列。
+ *
+ * 谁该调用它：传输层在收到**主机撤销**（CTAPHID_CANCEL）或重新分配通道
+ * （CTAPHID_INIT）时调用。这两件事都意味着"主机已经放弃刚才那次操作"，
+ * 此时若还把待取断言留着，一次早已结束的登录就还能继续产出签名。
+ *
+ * 另外两条失效路径不需要传输层参与：收到任何其它 CTAP2 命令时由
+ * ctap2_process() 自己清空，超时由状态机自己判定（见 ctap2_ga_pending.h）。
+ */
+void ctap2_abort_pending(void);
 
 #ifdef __cplusplus
 }

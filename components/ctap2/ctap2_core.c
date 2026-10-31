@@ -9,10 +9,13 @@
 #include "ctap2/ctap2_text.h"
 
 #include "ctap2_credential.h"   /* 私有头：无状态凭据 ID */
+#include "ctap2_resident.h"     /* 私有头：常驻凭据记录格式与封装 */
+#include "ctap2_ga_pending.h"   /* 私有头：getNextAssertion 状态机 */
 
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_timer.h"
 
 static const char *TAG = "CTAP2";
 
@@ -21,6 +24,13 @@ static const char *TAG = "CTAP2";
 _Static_assert(CTAP2_MASTER_KEY_LEN == CTAP2_MKEK_LEN,
                "CTAP2_MASTER_KEY_LEN 与 CTAP2_MKEK_LEN 不一致");
 
+/* 槽位上限在两个头文件里各有一份：一份是协议层的度量（ctap2_resident.h），
+   一份写在注入接口里（ctap2_env.h，集成方只看得到它）。锁住一致。 */
+_Static_assert(CTAP2_ENV_MAX_SLOTS == CTAP2_STORE_MAX_SLOTS,
+               "CTAP2_ENV_MAX_SLOTS 与 CTAP2_STORE_MAX_SLOTS 不一致");
+_Static_assert(CTAP2_ENV_RECORD_MAX == CTAP2_STORE_RECORD_MAX,
+               "CTAP2_ENV_RECORD_MAX 与 CTAP2_STORE_RECORD_MAX 不一致");
+
 /* ========================================================================= */
 /*                          由集成方注入的运行环境                            */
 /* ========================================================================= */
@@ -28,12 +38,41 @@ _Static_assert(CTAP2_MASTER_KEY_LEN == CTAP2_MKEK_LEN,
 static ctap2_user_presence_fn s_up_fn;
 static ctap2_mkek_load_fn     s_mkek_load_fn;
 
+/* 常驻凭据后端。整份结构体拷贝下来而不是只存指针：集成方常常是在函数里
+   构造一个局部适配器再传进来，只存指针会立刻悬空。结构体本身只有几个指针，
+   拷贝成本可以忽略。 */
+static ctap2_cred_store_t s_cred_store;
+static bool               s_has_cred_store;
+
 void ctap2_set_user_presence_handler(ctap2_user_presence_fn fn) {
     s_up_fn = fn;
 }
 
 void ctap2_set_master_key_loader(ctap2_mkek_load_fn fn) {
     s_mkek_load_fn = fn;
+}
+
+void ctap2_set_credential_store(const ctap2_cred_store_t *store) {
+    if (store == NULL) {
+        memset(&s_cred_store, 0, sizeof(s_cred_store));
+        s_has_cred_store = false;
+        return;
+    }
+    /* 缺任何一个必选方法都当作"没注入"：一个半截的后端只会在运行期
+       变成空指针调用。 */
+    if (!store->alloc_slot || !store->put || !store->get ||
+        !store->remove || !store->erase_all) {
+        ESP_LOGE(TAG, "凭据存储后端缺少必选方法，按未注入处理");
+        memset(&s_cred_store, 0, sizeof(s_cred_store));
+        s_has_cred_store = false;
+        return;
+    }
+    s_cred_store = *store;
+    s_has_cred_store = true;
+}
+
+void ctap2_abort_pending(void) {
+    ctap2_ga_pending_clear();
 }
 
 bool ctap2_init(void) {
@@ -96,7 +135,8 @@ static uint8_t up_result_to_status(ctap2_up_result_t up) {
  *     声明它会让平台尝试走 CTAP1/U2F 路径去调 authenticatorSelection，而本实现
  *     没有 U2F 层。
  *   - 0x03 aaguid：设备标识。
- *   - 0x04 options {"rk": false, "up": true}：不声明 clientPin（未实现），
+ *   - 0x04 options {"rk": ?, "up": true}：rk 的取值**取决于是否注入了凭据存储
+ *     后端**，见 ctap2_set_credential_store() 的说明。不声明 clientPin（未实现），
  *     不声明 uv（避免被平台当成自带用户验证的设备而绕过宿主 PIN）。
  *   - 0x05 maxMsgSize：告知平台本实现接受的净荷上限。
  *   - 0x09 transports ["usb"]：当前真实可用的传输。
@@ -123,8 +163,10 @@ static uint8_t ctap2_cmd_get_info(uint8_t *resp, size_t cap, size_t *out_len) {
 
     cbor_enc_uint(&e, 0x04);                /* options */
     cbor_enc_map_begin(&e);
-    /* 规范序要求键递增：rk(0x72,0x6b) < up(0x75,0x70) */
-    cbor_enc_tstr(&e, "rk"); cbor_enc_bool(&e, false);
+    /* 规范序要求键递增：rk(0x72,0x6b) < up(0x75,0x70)。
+       rk 如实反映能力：没有存储后端就必须报 false，否则平台会发起一份
+       设备根本存不下的可发现凭据注册，最后以 KEY_STORE_FULL 收场。 */
+    cbor_enc_tstr(&e, "rk"); cbor_enc_bool(&e, s_has_cred_store);
     cbor_enc_tstr(&e, "up"); cbor_enc_bool(&e, true);
     cbor_enc_map_end(&e);
 
@@ -189,11 +231,14 @@ typedef struct {
     size_t         user_id_len;
     const uint8_t *user_name;       /**< user.name，可显示给用户 */
     size_t         user_name_len;
+    const uint8_t *user_display_name;   /**< user.displayName：常驻凭据要存下来 */
+    size_t         user_display_name_len;
 
     bool           has_client_data_hash;
     bool           has_rp_id;
     bool           has_user_id;
     bool           has_user_name;
+    bool           has_user_display_name;
     bool           has_params;
     bool           es256_ok;        /**< pubKeyCredParams 中含 ES256 */
 
@@ -254,8 +299,16 @@ static uint8_t mc_parse_user(cbor_dec_t *d, mc_params_t *p) {
             if (cbor_peek(d) != CBOR_T_TSTR) return CTAP2_ERR_CBOR_UNEXPECTED_TYPE;
             if (!cbor_read_tstr(d, &p->user_name, &p->user_name_len)) return CTAP2_ERR_INVALID_CBOR;
             p->has_user_name = true;
+        } else if (tstr_eq(k, klen, "displayName")) {
+            /* displayName 只在常驻凭据里有用：注册时存下来，登录时（allowList
+               为空）原样回给平台，让账号选择器能显示"张三"而不是一串 id。 */
+            if (cbor_peek(d) != CBOR_T_TSTR) return CTAP2_ERR_CBOR_UNEXPECTED_TYPE;
+            if (!cbor_read_tstr(d, &p->user_display_name, &p->user_display_name_len)) {
+                return CTAP2_ERR_INVALID_CBOR;
+            }
+            p->has_user_display_name = true;
         } else {
-            /* displayName / icon */
+            /* icon */
             if (!cbor_skip(d)) return CTAP2_ERR_INVALID_CBOR;
         }
     }
@@ -447,10 +500,16 @@ static uint8_t mc_parse(const uint8_t *body, size_t body_len, mc_params_t *p) {
  *   - p: [in] 解析结果（用其 exclude_off）
  *   - mkek: [in] 主密钥
  *   - rp_hash: [in] 本次请求 rp.id 的 SHA-256
- * 做哪些处理：逐个取出描述符的 id 字段，尝试用主密钥解封。解封成功且其中的
- *            rpIdHash 与本次一致，即说明该凭据就是本设备为同一 rp 签发的，
- *            此时必须返回 CREDENTIAL_EXCLUDED，否则平台会重复注册同一账号。
- *            解封失败是绝大多数情况——那是别的认证器签发的凭据 ID——正常跳过。
+ * 做哪些处理：逐个取出描述符的 id 字段，按**长度**分流到两条路径：
+ *   - 93 字节 → 无状态：用主密钥解封。解封成功且 rpIdHash 相符，即说明该凭据
+ *     就是本设备为同一 rp 签发的；
+ *   - 16 字节 → 常驻：按 ID 里的槽位读出记录、解密，再要求记录里的 cred_id
+ *     与请求逐字节相等、rpIdHash 相符。
+ * 任一命中都必须返回 CREDENTIAL_EXCLUDED，否则平台会重复注册同一账号。
+ * 两种都不匹配（绝大多数情况）正常跳过——那是别的认证器签发的凭据 ID。
+ *
+ * 常驻那一支为什么还要比较 cred_id：槽位在 reset 之后会被复用，只按槽位读
+ * 会读到"另一个账号"的记录。cred_id 里那 13 字节随机正是为了这个比较。
  * 返回哪些值：
  *   - CTAP2_OK: 未发现匹配的凭据
  *   - CTAP2_ERR_CREDENTIAL_EXCLUDED: 发现匹配
@@ -486,15 +545,38 @@ static uint8_t mc_check_exclude(const uint8_t *body, size_t body_len,
                 if (cbor_peek(&d) != CBOR_T_BSTR) return CTAP2_ERR_CBOR_UNEXPECTED_TYPE;
                 if (!cbor_read_bstr(&d, &cid, &clen)) return CTAP2_ERR_INVALID_CBOR;
 
-                uint8_t priv[CTAP2_P256_SCALAR_LEN];
-                uint8_t rp_of_cred[CTAP2_SHA256_LEN];
+                const ctap2_cred_kind_t kind = ctap2_cred_id_classify(cid, clen);
 
-                if (ctap2_cred_id_open(mkek, cid, clen, priv, rp_of_cred)) {
-                    bool same_rp = (memcmp(rp_of_cred, rp_hash, CTAP2_SHA256_LEN) == 0);
-                    memset(priv, 0, sizeof(priv));
-                    if (same_rp) {
-                        ESP_LOGI(TAG, "excludeList 命中：该 rp 的凭据已存在于本设备");
-                        return CTAP2_ERR_CREDENTIAL_EXCLUDED;
+                if (kind == CTAP2_CRED_KIND_STATELESS) {
+                    uint8_t priv[CTAP2_P256_SCALAR_LEN];
+                    uint8_t rp_of_cred[CTAP2_SHA256_LEN];
+
+                    if (ctap2_cred_id_open(mkek, cid, clen, priv, rp_of_cred)) {
+                        bool same_rp = (memcmp(rp_of_cred, rp_hash, CTAP2_SHA256_LEN) == 0);
+                        ctap2_secure_zero(priv, sizeof(priv));
+                        if (same_rp) {
+                            ESP_LOGI(TAG, "excludeList 命中：该 rp 的无状态凭据已存在于本设备");
+                            return CTAP2_ERR_CREDENTIAL_EXCLUDED;
+                        }
+                    }
+                    ctap2_secure_zero(priv, sizeof(priv));
+                } else if (kind == CTAP2_CRED_KIND_RESIDENT && s_has_cred_store) {
+                    uint16_t slot = 0;
+                    if (ctap2_resident_id_slot(cid, &slot)) {
+                        ctap2_store_record_t  rec;
+                        ctap2_resident_cred_t res;
+
+                        const bool hit =
+                            (s_cred_store.get(s_cred_store.ctx, slot, &rec) == CTAP2_STORE_OK) &&
+                            ctap2_resident_open(mkek, rec.blob, rec.len, slot, &res) &&
+                            (memcmp(res.cred_id, cid, CTAP2_RESIDENT_CRED_ID_LEN) == 0) &&
+                            (memcmp(res.rp_id_hash, rp_hash, CTAP2_SHA256_LEN) == 0);
+
+                        ctap2_secure_zero(&res, sizeof(res));
+                        if (hit) {
+                            ESP_LOGI(TAG, "excludeList 命中：该 rp 的常驻凭据已存在于本设备");
+                            return CTAP2_ERR_CREDENTIAL_EXCLUDED;
+                        }
                     }
                 }
             } else {
@@ -608,13 +690,16 @@ static uint8_t ctap2_cmd_make_credential(const uint8_t *body, size_t body_len,
     uint8_t     mkek[CTAP2_MKEK_LEN];
     uint8_t     priv[CTAP2_P256_SCALAR_LEN];
     uint8_t     rp_hash[CTAP2_SHA256_LEN];
+    /* 按两条路径里更长的那个开：无状态的 93 字节。常驻路径只用前 16 字节。 */
     uint8_t     cred_id[CTAP2_CRED_ID_LEN];
+    size_t      cred_id_len = 0;
     uint8_t     auth_data[MC_AUTH_DATA_MAX];
 
     uint8_t st;
 
     memset(mkek, 0, sizeof(mkek));
     memset(priv, 0, sizeof(priv));
+    memset(cred_id, 0, sizeof(cred_id));
 
     /* ---- 1. 解析与必需字段 ---- */
     st = mc_parse(body, body_len, &p);
@@ -656,9 +741,12 @@ static uint8_t ctap2_cmd_make_credential(const uint8_t *body, size_t body_len,
         ESP_LOGW(TAG, "pubKeyCredParams 中不含 ES256，拒绝");
         return CTAP2_ERR_UNSUPPORTED_ALGORITHM;
     }
-    if (p.rk_requested) {
-        /* 无状态设计不做常驻凭据 */
-        ESP_LOGW(TAG, "平台请求常驻凭据(rk)，本实现不支持");
+    /* 常驻凭据（rk=true）只有注入了存储后端才允许。未注入时保持与引入常驻
+       凭据之前**完全相同**的行为（UNSUPPORTED_OPTION），而不是"收下请求、
+       回一个成功、却没有真的存下任何东西"——后者会让平台保存一个设备上
+       并不存在的凭据，直到下次登录才暴露。 */
+    if (p.rk_requested && !s_has_cred_store) {
+        ESP_LOGW(TAG, "平台请求常驻凭据(rk)，但本构建未注入凭据存储，拒绝");
         return CTAP2_ERR_UNSUPPORTED_OPTION;
     }
     if (p.uv_requested) {
@@ -696,15 +784,30 @@ static uint8_t ctap2_cmd_make_credential(const uint8_t *body, size_t body_len,
     /* ---- 4. excludeList ---- */
     st = mc_check_exclude(body, body_len, &p, mkek, rp_hash);
     if (st != CTAP2_OK) {
-        memset(mkek, 0, sizeof(mkek));
+        ctap2_secure_zero(mkek, sizeof(mkek));
         return st;
+    }
+
+    /* ---- 4.5 常驻凭据的容量预检（必须在等用户按按键之前）----
+       先查再等：让用户按一次键、然后换来"存储已满"，是一件完全可以避免的
+       糟糕体验。顺带让 KEY_STORE_FULL 的用例能证明"根本没有调用过到场回调"。
+       alloc_slot 只查询不预留；单任务执行下，从查到的这一刻到下方 put 之间
+       不会有第二个请求插进来。 */
+    uint16_t rk_slot = 0;
+    if (p.rk_requested) {
+        if (s_cred_store.alloc_slot(s_cred_store.ctx, &rk_slot) != CTAP2_STORE_OK) {
+            ESP_LOGW(TAG, "常驻凭据存储已满（上限 %u 条），拒绝签发",
+                     (unsigned)CTAP2_STORE_MAX_SLOTS);
+            ctap2_secure_zero(mkek, sizeof(mkek));
+            return CTAP2_ERR_KEY_STORE_FULL;
+        }
     }
 
     /* ---- 5. 用户到场 ---- */
     /* 回调缺失时必须拒绝而不是放行：忘记注入回调的构建应当是"不可用"，
        而不是"无声地不安全"。 */
     if (!s_up_fn) {
-        memset(mkek, 0, sizeof(mkek));
+        ctap2_secure_zero(mkek, sizeof(mkek));
         ESP_LOGE(TAG, "未注入用户到场回调，拒绝签发凭据");
         return CTAP2_ERR_OPERATION_DENIED;
     }
@@ -720,33 +823,126 @@ static uint8_t ctap2_cmd_make_credential(const uint8_t *body, size_t body_len,
     };
     st = up_result_to_status(s_up_fn(&up_req));
     if (st != CTAP2_OK) {
-        memset(mkek, 0, sizeof(mkek));
+        ctap2_secure_zero(mkek, sizeof(mkek));
         ESP_LOGW(TAG, "用户未确认，状态码 0x%02X", st);
         return st;
     }
 
-    /* ---- 6. 生成密钥并封装凭据 ID ---- */
+    /* ---- 6. 生成密钥并决定凭据 ID ---- */
     uint8_t x[CTAP2_P256_SCALAR_LEN];
     uint8_t y[CTAP2_P256_SCALAR_LEN];
 
     if (!ctap2_p256_keygen(priv, x, y)) {
-        memset(mkek, 0, sizeof(mkek));
+        ctap2_secure_zero(mkek, sizeof(mkek));
         return CTAP2_ERR_PROCESSING;
     }
 
-    bool wrapped = ctap2_cred_id_create(mkek, priv, rp_hash, cred_id);
+    /* 缓冲区 cred_id / cred_id_len 在函数开头声明：两条路径共用 */
 
-    /* 主密钥与私钥的明文到此为止，后续路径不再需要 */
-    memset(mkek, 0, sizeof(mkek));
-    memset(priv, 0, sizeof(priv));
+    if (p.rk_requested) {
+        ctap2_resident_cred_t res;
+        memset(&res, 0, sizeof(res));
 
-    if (!wrapped) {
-        return CTAP2_ERR_PROCESSING;
+        uint8_t rnd[CTAP2_RESIDENT_ID_RAND_LEN];
+        if (!ctap2_random_bytes(rnd, sizeof(rnd))) {
+            ctap2_secure_zero(mkek, sizeof(mkek));
+            ctap2_secure_zero(priv, sizeof(priv));
+            return CTAP2_ERR_PROCESSING;
+        }
+        ctap2_resident_id_make(rk_slot, rnd, res.cred_id);
+        ctap2_secure_zero(rnd, sizeof(rnd));
+
+        memcpy(res.priv, priv, CTAP2_P256_SCALAR_LEN);
+        memcpy(res.rp_id_hash, rp_hash, CTAP2_SHA256_LEN);
+        res.alg   = (int16_t)COSE_ALG_ES256;
+        res.flags = CTAP2_RESIDENT_FLAG_RK;
+
+        /* user.id 的长度已在校验阶段限到 64 字节以内 */
+        res.user_id_len = (uint16_t)p.user_id_len;
+        memcpy(res.user_id, p.user_id, p.user_id_len);
+
+        /* 名字超过 64 字节就**不存**，而不是截断：截断可能切在 UTF-8 多字节
+           字符中间，回给平台时就是一串非法文本。少一个显示名总比让浏览器
+           解析失败好，凭据本身仍然完全可用。 */
+        if (p.has_user_name) {
+            if (p.user_name_len <= CTAP2_RESIDENT_STR_MAX) {
+                res.has_user_name = true;
+                res.user_name_len = (uint16_t)p.user_name_len;
+                memcpy(res.user_name, p.user_name, p.user_name_len);
+            } else {
+                ESP_LOGW(TAG, "user.name 超过 %u 字节，不存入常驻凭据（凭据本身照常可用）",
+                         (unsigned)CTAP2_RESIDENT_STR_MAX);
+            }
+        }
+        if (p.has_user_display_name) {
+            if (p.user_display_name_len <= CTAP2_RESIDENT_STR_MAX) {
+                res.has_user_display_name = true;
+                res.user_display_name_len = (uint16_t)p.user_display_name_len;
+                memcpy(res.user_display_name, p.user_display_name,
+                       p.user_display_name_len);
+            } else {
+                ESP_LOGW(TAG, "user.displayName 超过 %u 字节，不存入常驻凭据",
+                         (unsigned)CTAP2_RESIDENT_STR_MAX);
+            }
+        }
+
+        uint8_t blob[CTAP2_STORE_RECORD_MAX];
+        size_t  blob_len = 0;
+
+        /* seal 会清零 res.priv */
+        const bool sealed = ctap2_resident_seal(mkek, rk_slot, &res,
+                                                blob, sizeof(blob), &blob_len);
+
+        ctap2_secure_zero(mkek, sizeof(mkek));
+        ctap2_secure_zero(priv, sizeof(priv));
+
+        if (!sealed) {
+            ctap2_secure_zero(&res, sizeof(res));
+            return CTAP2_ERR_PROCESSING;
+        }
+
+        ctap2_store_record_t rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.slot = rk_slot;
+        rec.len  = (uint16_t)blob_len;
+        memcpy(rec.blob, blob, blob_len);
+        ctap2_secure_zero(blob, sizeof(blob));
+
+        const ctap2_store_status_t sst = s_cred_store.put(s_cred_store.ctx, &rec);
+        const uint16_t uid_len = res.user_id_len;
+
+        memcpy(cred_id, res.cred_id, CTAP2_RESIDENT_CRED_ID_LEN);
+        cred_id_len = CTAP2_RESIDENT_CRED_ID_LEN;
+        ctap2_secure_zero(&res, sizeof(res));
+        ctap2_secure_zero(&rec, sizeof(rec));
+
+        /* 写不进去就不能回成功：平台一旦收下这个 ID，就会认为设备上存着对应
+           的凭据，而实际上没有——那要等到下一次登录才会暴露。 */
+        if (sst != CTAP2_STORE_OK) {
+            ESP_LOGE(TAG, "常驻凭据写入失败（状态 %d），不返回凭据 ID", (int)sst);
+            return (sst == CTAP2_STORE_FULL) ? CTAP2_ERR_KEY_STORE_FULL
+                                             : CTAP2_ERR_PROCESSING;
+        }
+
+        ESP_LOGI(TAG, "已签发常驻凭据：槽位 %u，user.id %u 字节",
+                 (unsigned)rk_slot, (unsigned)uid_len);
+    } else {
+        /* 无状态路径：与引入常驻凭据之前逐字节一致，平台上已保存的那批
+           93 字节凭据 ID 因此继续有效。 */
+        const bool wrapped = ctap2_cred_id_create(mkek, priv, rp_hash, cred_id);
+
+        ctap2_secure_zero(mkek, sizeof(mkek));
+        ctap2_secure_zero(priv, sizeof(priv));
+
+        if (!wrapped) {
+            return CTAP2_ERR_PROCESSING;
+        }
+        cred_id_len = sizeof(cred_id);
     }
 
     /* ---- 7. authData 与响应 ---- */
     size_t ad_len = 0;
-    st = mc_build_auth_data(rp_hash, cred_id, sizeof(cred_id), x, y,
+    st = mc_build_auth_data(rp_hash, cred_id, cred_id_len, x, y,
                             auth_data, sizeof(auth_data), &ad_len);
     if (st != CTAP2_OK) {
         ESP_LOGE(TAG, "组装 authData 失败");
@@ -768,8 +964,9 @@ static uint8_t ctap2_cmd_make_credential(const uint8_t *body, size_t body_len,
     }
 
     *out_len = cbor_enc_len(&e);
-    ESP_LOGI(TAG, "已签发凭据：rp='%.*s' 凭据 ID %d 字节",
-             (int)p.rp_id_len, (const char *)p.rp_id, (int)sizeof(cred_id));
+    ESP_LOGI(TAG, "已签发凭据：rp='%.*s' 凭据 ID %zu 字节%s",
+             (int)p.rp_id_len, (const char *)p.rp_id, cred_id_len,
+             p.rk_requested ? "（常驻）" : "（无状态）");
     return CTAP2_OK;
 }
 
@@ -931,6 +1128,183 @@ static uint8_t ga_parse(const uint8_t *body, size_t body_len, ga_params_t *p) {
     return CTAP2_OK;
 }
 
+
+/**
+ * @brief 组装断言用的 authData
+ *
+ * @details
+ * 传入参数：
+ *   - rp_hash: [in] rpId 的 SHA-256
+ *   - flags:   [in] 标志字节（bit0 UP，将来 bit2 UV）
+ *   - out / cap: [out] 输出缓冲区及其容量
+ *   - out_len: [out] 实际长度
+ * 做哪些处理：按 CTAP2 规定依次写入 rpIdHash(32) || flags(1) || signCount(4, 大端)。
+ *   断言不带凭据数据，故 AT 位必须为 0、后面也不跟 aaguid 与 COSE 公钥——
+ *   公钥平台早就在注册时存下了。
+ *   signCount 恒为 0。无状态凭据没有可持久化的地方（凭据 ID 由平台原样保存，
+ *   认证器无法在断言时改写它）；常驻凭据虽然有地方存，但**故意不维护**：
+ *   每次断言都写一次 flash 换来的只是"依赖计数器的 RP 能做克隆检测"，而同一个
+ *   AAGUID 下的无状态凭据反正恒报 0，RP 早就不可能靠它做判断。WebAuthn 明确
+ *   允许恒为 0（视作"该认证器不维护计数器"）。
+ * 返回哪些值：
+ *   - CTAP2_OK: 成功
+ *   - CTAP2_ERR_PROCESSING: 缓冲区不足
+ */
+static uint8_t ga_build_auth_data(const uint8_t rp_hash[CTAP2_SHA256_LEN],
+                                  uint8_t flags,
+                                  uint8_t *out, size_t cap, size_t *out_len) {
+    if (cap < CTAP2_SHA256_LEN + 1 + 4) {
+        return CTAP2_ERR_PROCESSING;
+    }
+
+    size_t n = 0;
+    memcpy(out + n, rp_hash, CTAP2_SHA256_LEN); n += CTAP2_SHA256_LEN;
+
+    out[n++] = flags;
+    out[n++] = 0x00;                            /* signCount = 0，大端 */
+    out[n++] = 0x00;
+    out[n++] = 0x00;
+    out[n++] = 0x00;
+
+    *out_len = n;
+    return CTAP2_OK;
+}
+
+/** 断言响应里"选中了哪条凭据" */
+typedef struct {
+    bool           resident;        /**< 是否常驻（决定要不要回 user 字段） */
+    uint8_t        priv[CTAP2_P256_SCALAR_LEN];
+    uint8_t        cred_id[CTAP2_RESIDENT_CRED_ID_LEN]; /**< 常驻路径的 ID 存放处 */
+    const uint8_t *cred_id_ptr;     /**< 两条路径统一用它：指向请求或上面的数组 */
+    size_t         cred_id_len;
+
+    /* 以下仅常驻路径有效，指针指向调用方的 ctap2_resident_cred_t */
+    const uint8_t *user_id;
+    uint16_t       user_id_len;
+    const uint8_t *user_name;
+    uint16_t       user_name_len;
+    const uint8_t *user_display;
+    uint16_t       user_display_len;
+} ga_hit_t;
+
+/** 组装一次断言的输入 */
+typedef struct {
+    const uint8_t *priv;
+    const uint8_t *rp_id_hash;
+    const uint8_t *client_data_hash;
+    uint8_t        flags;
+
+    const uint8_t *cred_id;
+    size_t         cred_id_len;
+
+    /* user 字段：user_id 为 NULL 表示不输出（有 allowList 的断言不带 user） */
+    const uint8_t *user_id;
+    uint16_t       user_id_len;
+    const uint8_t *user_name;
+    uint16_t       user_name_len;
+    const uint8_t *user_display;
+    uint16_t       user_display_len;
+
+    /* numberOfCredentials：<= 1 时不输出（规范只为"多于一条"定义该字段） */
+    int            num_credentials;
+} ga_assert_t;
+
+/**
+ * @brief 组装一条断言响应并签名
+ *
+ * @details
+ * 传入参数：
+ *   - a: [in] 断言参数（见 ga_assert_t）
+ *   - resp / cap: [out] 输出缓冲区及其容量
+ *   - out_len: [out] 净荷长度
+ * 做哪些处理：
+ *   1. 组装 authData（rpIdHash || flags || signCount）；
+ *   2. 对 SHA-256(authData || clientDataHash) 做 ECDSA 签名（DER 编码）；
+ *   3. 按规范序输出 0x01 credential、0x02 authData、0x03 signature，
+ *      以及可选的 0x04 user、0x05 numberOfCredentials。
+ *
+ *   user 映射内部的键序必须手工写对：id(0x62) < name(0x64) < displayName(0x6b)，
+ *   这是**编码后字节**的比较结果，不是字母序也不是长度序。
+ * 返回哪些值：
+ *   - CTAP2_OK: 成功
+ *   - CTAP2_ERR_PROCESSING: 签名失败或缓冲区不足
+ */
+static uint8_t ga_emit(const ga_assert_t *a, uint8_t *resp, size_t cap,
+                       size_t *out_len) {
+    uint8_t auth_data[GA_AUTH_DATA_MAX];
+    uint8_t to_sign[GA_SIGN_INPUT_MAX];
+    uint8_t digest[CTAP2_SHA256_LEN];
+    uint8_t sig[CTAP2_P256_SIG_LEN];
+    size_t  sig_len = 0;
+
+    size_t ad_len = 0;
+    uint8_t st = ga_build_auth_data(a->rp_id_hash, a->flags,
+                                    auth_data, sizeof(auth_data), &ad_len);
+    if (st != CTAP2_OK) {
+        return st;
+    }
+
+    memcpy(to_sign, auth_data, ad_len);
+    memcpy(to_sign + ad_len, a->client_data_hash, CTAP2_SHA256_LEN);
+
+    const bool hashed = ctap2_sha256(to_sign, ad_len + CTAP2_SHA256_LEN, digest);
+    ctap2_secure_zero(to_sign, sizeof(to_sign));
+    if (!hashed) {
+        return CTAP2_ERR_PROCESSING;
+    }
+
+    if (!ctap2_p256_sign(a->priv, digest, sig, &sig_len)) {
+        ctap2_secure_zero(digest, sizeof(digest));
+        return CTAP2_ERR_PROCESSING;
+    }
+    ctap2_secure_zero(digest, sizeof(digest));
+
+    cbor_enc_t e;
+    cbor_enc_init(&e, resp, cap);
+    cbor_enc_map_begin(&e);
+
+    cbor_enc_uint(&e, 0x01);                            /* credential */
+    cbor_enc_map_begin(&e);
+    /* 规范序按"编码后字节序"排：'id'(3 字节) 在 'type'(5 字节) 之前 */
+    cbor_enc_tstr(&e, "id");   cbor_enc_bstr(&e, a->cred_id, a->cred_id_len);
+    cbor_enc_tstr(&e, "type"); cbor_enc_tstr(&e, "public-key");
+    cbor_enc_map_end(&e);
+
+    cbor_enc_uint(&e, 0x02); cbor_enc_bstr(&e, auth_data, ad_len);
+    cbor_enc_uint(&e, 0x03); cbor_enc_bstr(&e, sig, sig_len);
+
+    if (a->user_id != NULL) {
+        cbor_enc_uint(&e, 0x04);                        /* user */
+        cbor_enc_map_begin(&e);
+        cbor_enc_tstr(&e, "id");
+        cbor_enc_bstr(&e, a->user_id, a->user_id_len);
+        if (a->user_name_len > 0) {
+            cbor_enc_tstr(&e, "name");
+            cbor_enc_tstr_n(&e, a->user_name, a->user_name_len);
+        }
+        if (a->user_display_len > 0) {
+            cbor_enc_tstr(&e, "displayName");
+            cbor_enc_tstr_n(&e, a->user_display, a->user_display_len);
+        }
+        cbor_enc_map_end(&e);
+    }
+
+    if (a->num_credentials > 1) {
+        cbor_enc_uint(&e, 0x05);
+        cbor_enc_uint(&e, (uint64_t)a->num_credentials);
+    }
+
+    cbor_enc_map_end(&e);
+
+    if (!cbor_enc_ok(&e)) {
+        ESP_LOGE(TAG, "组装 GetAssertion 响应失败（缓冲区 %zu 字节）", cap);
+        return CTAP2_ERR_PROCESSING;
+    }
+
+    *out_len = cbor_enc_len(&e);
+    return CTAP2_OK;
+}
+
 /**
  * @brief 从 allowList 中挑出一条属于本设备的凭据
  *
@@ -940,22 +1314,25 @@ static uint8_t ga_parse(const uint8_t *body, size_t body_len, ga_params_t *p) {
  *   - p: [in] 解析结果（用其 allow_off / has_allow）
  *   - mkek: [in] 主密钥
  *   - rp_hash: [in] 本次请求 rpId 的 SHA-256
- *   - out_cid / out_cid_len: [out] 选中凭据的 ID（指向原缓冲区，不做拷贝）
- *   - out_priv: [out] 该凭据的私钥标量
- * 做哪些处理：按顺序逐个取出描述符的 id 字段并尝试解封。
- *            - 解封失败：该凭据不是本设备签发的（绝大多数情况），跳过；
- *            - 解封成功但 rpIdHash 不符：是别的 rp 的凭据，跳过——这条检查
- *              正是把 rpIdHash 封进凭据 ID 的意义所在，它挡住了"把 A 站的
- *              凭据 ID 拿到 B 站去用"这种挪用；
- *            - 解封成功且 rpIdHash 相符：即选中，返回第一个命中项。
- *            取第一个而不是最后一个，是为了让同一次请求的选结果可复现。
+ *   - hit: [out] 命中凭据（私钥、ID；常驻时还带用户信息）
+ *   - res: [out] 常驻凭据记录的暂存区。**调用方必须保证它的生命周期覆盖 hit
+ *          的使用期**：hit->user_* 指向这里。
+ * 做哪些处理：按平台给出的顺序逐个取出描述符的 id，先按**长度**分流：
  *
- *            allowList 缺失或为空都返回 NO_CREDENTIALS：这两种情况在规范里
- *            都表示"用本设备上该 rp 的任意可发现凭据"，而本实现不做常驻凭据
- *            （GetInfo 里 rk=false），设备上根本不存在可枚举的凭据。这里如实
- *            回答"没有"，而不是随便挑一条。
+ *   - 93 字节 → 无状态：用主密钥解封。
+ *       - 解封失败：该凭据不是本设备签发的（绝大多数情况），跳过；
+ *       - 解封成功但 rpIdHash 不符：是别的 rp 的凭据，跳过——这条检查正是把
+ *         rpIdHash 封进凭据 ID 的意义所在，它挡住了"把 A 站的凭据 ID 拿到
+ *         B 站去用"这种挪用；
+ *       - 解封成功且相符：命中。
+ *   - 16 字节 → 常驻：按 ID 里的槽位读记录、解密，再要求记录里的 cred_id
+ *     与请求逐字节相等、rpIdHash 相符。前者挡住"reset 之后槽位被复用，
+ *     旧 ID 命中新凭据"。
+ *   - 其它长度或标记不符：跳过，不报错（allowList 里混着别的认证器的 ID 是常态）。
+ *
+ * 取第一个命中而不是最后一个，是为了让同一次请求的结果可复现。
  * 返回哪些值：
- *   - CTAP2_OK: 选中，out_* 有效
+ *   - CTAP2_OK: 选中，hit 有效
  *   - CTAP2_ERR_NO_CREDENTIALS: 没有属于本设备且匹配该 rp 的凭据
  *   - 其余: 结构非法
  */
@@ -963,8 +1340,8 @@ static uint8_t ga_select_credential(const uint8_t *body, size_t body_len,
                                     const ga_params_t *p,
                                     const uint8_t mkek[CTAP2_MKEK_LEN],
                                     const uint8_t rp_hash[CTAP2_SHA256_LEN],
-                                    const uint8_t **out_cid, size_t *out_cid_len,
-                                    uint8_t out_priv[CTAP2_P256_SCALAR_LEN]) {
+                                    ga_hit_t *hit,
+                                    ctap2_resident_cred_t *res) {
     if (!p->has_allow) {
         return CTAP2_ERR_NO_CREDENTIALS;
     }
@@ -991,20 +1368,67 @@ static uint8_t ga_select_credential(const uint8_t *body, size_t body_len,
                 if (cbor_peek(&d) != CBOR_T_BSTR) return CTAP2_ERR_CBOR_UNEXPECTED_TYPE;
                 if (!cbor_read_bstr(&d, &cid, &clen)) return CTAP2_ERR_INVALID_CBOR;
 
-                uint8_t priv[CTAP2_P256_SCALAR_LEN];
-                uint8_t rp_of_cred[CTAP2_SHA256_LEN];
+                const ctap2_cred_kind_t kind = ctap2_cred_id_classify(cid, clen);
 
-                if (ctap2_cred_id_open(mkek, cid, clen, priv, rp_of_cred)) {
-                    if (memcmp(rp_of_cred, rp_hash, CTAP2_SHA256_LEN) == 0) {
-                        memcpy(out_priv, priv, CTAP2_P256_SCALAR_LEN);
-                        *out_cid     = cid;
-                        *out_cid_len = clen;
-                        memset(priv, 0, sizeof(priv));
-                        return CTAP2_OK;
+                if (kind == CTAP2_CRED_KIND_STATELESS) {
+                    uint8_t priv[CTAP2_P256_SCALAR_LEN];
+                    uint8_t rp_of_cred[CTAP2_SHA256_LEN];
+
+                    if (ctap2_cred_id_open(mkek, cid, clen, priv, rp_of_cred)) {
+                        if (memcmp(rp_of_cred, rp_hash, CTAP2_SHA256_LEN) == 0) {
+                            memset(hit, 0, sizeof(*hit));
+                            hit->resident    = false;
+                            hit->cred_id_ptr = cid;
+                            hit->cred_id_len = clen;
+                            memcpy(hit->priv, priv, CTAP2_P256_SCALAR_LEN);
+                            ctap2_secure_zero(priv, sizeof(priv));
+                            return CTAP2_OK;
+                        }
+                        ESP_LOGW(TAG, "allowList 中有本设备签发但属于其它 rp 的凭据，跳过");
                     }
-                    ESP_LOGW(TAG, "allowList 中有本设备签发但属于其它 rp 的凭据，跳过");
+                    ctap2_secure_zero(priv, sizeof(priv));
+                } else if (kind == CTAP2_CRED_KIND_RESIDENT && s_has_cred_store) {
+                    uint16_t slot = 0;
+                    if (!ctap2_resident_id_slot(cid, &slot)) {
+                        continue;
+                    }
+
+                    ctap2_store_record_t rec;
+                    if (s_cred_store.get(s_cred_store.ctx, slot, &rec) != CTAP2_STORE_OK) {
+                        continue;
+                    }
+
+                    memset(res, 0, sizeof(*res));
+                    if (!ctap2_resident_open(mkek, rec.blob, rec.len, slot, res)) {
+                        continue;
+                    }
+                    /* 槽位会复用：必须确认这一格确实是平台问的那一条 */
+                    if (memcmp(res->cred_id, cid, CTAP2_RESIDENT_CRED_ID_LEN) != 0) {
+                        ESP_LOGW(TAG, "常驻凭据槽位 %u 的 ID 与请求不符，跳过",
+                                 (unsigned)slot);
+                        continue;
+                    }
+                    if (memcmp(res->rp_id_hash, rp_hash, CTAP2_SHA256_LEN) != 0) {
+                        ESP_LOGW(TAG, "常驻凭据属于其它 rp，跳过");
+                        continue;
+                    }
+
+                    memset(hit, 0, sizeof(*hit));
+                    hit->resident    = true;
+                    hit->cred_id_len = CTAP2_RESIDENT_CRED_ID_LEN;
+                    memcpy(hit->cred_id, res->cred_id, CTAP2_RESIDENT_CRED_ID_LEN);
+                    hit->cred_id_ptr = hit->cred_id;
+                    memcpy(hit->priv, res->priv, CTAP2_P256_SCALAR_LEN);
+
+                    hit->user_id       = res->user_id;
+                    hit->user_id_len   = res->user_id_len;
+                    hit->user_name     = res->user_name;
+                    hit->user_name_len = res->has_user_name ? res->user_name_len : 0;
+                    hit->user_display  = res->user_display_name;
+                    hit->user_display_len =
+                        res->has_user_display_name ? res->user_display_name_len : 0;
+                    return CTAP2_OK;
                 }
-                memset(priv, 0, sizeof(priv));
             } else {
                 /* type / transports */
                 if (!cbor_skip(&d)) return CTAP2_ERR_INVALID_CBOR;
@@ -1016,38 +1440,82 @@ static uint8_t ga_select_credential(const uint8_t *body, size_t body_len,
 }
 
 /**
- * @brief 组装断言用的 authData
+ * @brief 枚举该 rp 的常驻凭据，并把第一条的完整内容取出来
  *
  * @details
  * 传入参数：
- *   - rp_hash: [in] rpId 的 SHA-256
- *   - out / cap: [out] 输出缓冲区及其容量
- *   - out_len: [out] 实际长度
- * 做哪些处理：按 CTAP2 规定依次写入 rpIdHash(32) || flags(1) || signCount(4, 大端)。
- *   flags 取 0x01，即只置 UP 位。与 MakeCredential 的差别在于断言不带凭据数据，
- *   故 AT 位必须为 0、后面也不跟 aaguid 与 COSE 公钥——公钥平台早就在注册时存下了。
- *   signCount 同样恒为 0，原因见 ctap2_credential.h 的说明。
+ *   - mkek:  [in] 主密钥
+ *   - rp_hash: [in] 本次请求 rpId 的 SHA-256
+ *   - first: [out] 第一条命中凭据的完整记录（含私钥）；无命中时不改
+ *   - ids:   [out] 命中凭据的 ID 列表
+ *   - count: [out] 命中条数（最多 CTAP2_MAX_PENDING_ASSERTIONS）
+ * 做哪些处理：
+ *   1. 逐个槽位读取记录；NOT_FOUND 是正常的空槽，跳过；
+ *   2. 单格读取失败或解密失败只跳过该格，**不放弃整次枚举**——否则一条坏记录
+ *      会让用户彻底登录不上，而少列一条他只是找不到那个账号；
+ *   3. 只收 rpIdHash 相符的记录；
+ *   4. 收满 CTAP2_MAX_PENDING_ASSERTIONS 条即停止：我们只承诺给出这么多，
+ *      numberOfCredentials 也就报这么多，平台不会来取第 9 条。
+ *
+ * 为什么 count 要按"能给出的条数"计而不是"设备里总共有多少"：规范允许
+ * numberOfCredentials 只描述本次响应里可用的凭据数，而谎报更大的值会让平台
+ * 账户选择器显示不存在的条目，并在用户点选时收到 NOT_ALLOWED。
  * 返回哪些值：
- *   - CTAP2_OK: 成功
- *   - CTAP2_ERR_PROCESSING: 缓冲区不足
+ *   - CTAP2_OK: 至少命中一条，first / ids / count 有效
+ *   - CTAP2_ERR_NO_CREDENTIALS: 该 rp 在本设备上没有常驻凭据
  */
-static uint8_t ga_build_auth_data(const uint8_t rp_hash[CTAP2_SHA256_LEN],
-                                  uint8_t *out, size_t cap, size_t *out_len) {
-    if (cap < CTAP2_SHA256_LEN + 1 + 4) {
-        return CTAP2_ERR_PROCESSING;
+static uint8_t ga_scan_resident(
+        const uint8_t mkek[CTAP2_MKEK_LEN],
+        const uint8_t rp_hash[CTAP2_SHA256_LEN],
+        ctap2_resident_cred_t *first,
+        uint8_t ids[CTAP2_MAX_PENDING_ASSERTIONS][CTAP2_RESIDENT_CRED_ID_LEN],
+        uint8_t *count) {
+    *count = 0;
+
+    if (!s_has_cred_store) {
+        return CTAP2_ERR_NO_CREDENTIALS;
     }
 
-    size_t n = 0;
-    memcpy(out + n, rp_hash, CTAP2_SHA256_LEN); n += CTAP2_SHA256_LEN;
+    for (uint16_t slot = 0; slot < CTAP2_STORE_MAX_SLOTS; slot++) {
+        ctap2_store_record_t rec;
+        const ctap2_store_status_t sst = s_cred_store.get(s_cred_store.ctx, slot, &rec);
 
-    out[n++] = 0x01;                            /* UP */
-    out[n++] = 0x00;                            /* signCount = 0，大端 */
-    out[n++] = 0x00;
-    out[n++] = 0x00;
-    out[n++] = 0x00;
+        if (sst == CTAP2_STORE_NOT_FOUND) {
+            continue;
+        }
+        if (sst != CTAP2_STORE_OK) {
+            ESP_LOGW(TAG, "读取常驻凭据槽位 %u 失败，跳过", (unsigned)slot);
+            continue;
+        }
 
-    *out_len = n;
-    return CTAP2_OK;
+        ctap2_resident_cred_t res;
+        memset(&res, 0, sizeof(res));
+        if (!ctap2_resident_open(mkek, rec.blob, rec.len, slot, &res)) {
+            ESP_LOGW(TAG, "常驻凭据槽位 %u 解密失败（记录损坏或主密钥已变），跳过",
+                     (unsigned)slot);
+            continue;
+        }
+        if (memcmp(res.rp_id_hash, rp_hash, CTAP2_SHA256_LEN) != 0) {
+            ctap2_secure_zero(&res, sizeof(res));
+            continue;
+        }
+
+        const bool is_first = (*count == 0);
+        if (is_first) {
+            *first = res;      /* 结构体拷贝，连私钥一起留下 */
+        }
+        memcpy(ids[*count], res.cred_id, CTAP2_RESIDENT_CRED_ID_LEN);
+        (*count)++;
+        if (!is_first) {
+            ctap2_secure_zero(&res, sizeof(res));
+        }
+
+        if (*count >= CTAP2_MAX_PENDING_ASSERTIONS) {
+            break;
+        }
+    }
+
+    return (*count == 0) ? CTAP2_ERR_NO_CREDENTIALS : CTAP2_OK;
 }
 
 /**
@@ -1062,21 +1530,22 @@ static uint8_t ga_build_auth_data(const uint8_t rp_hash[CTAP2_SHA256_LEN],
  *   1. 解析请求并校验必需字段与取值范围
  *   2. 校验 PIN 相关字段与选项
  *   3. 载入主密钥，计算 rpIdHash
- *   4. 在 allowList 中挑选属于本设备且属于该 rp 的凭据（顺便解出私钥）
+ *   4. 挑选凭据：
+ *      - 有 allowList → 在其中挑一条（无状态或常驻都行）；
+ *      - 无 allowList → 枚举该 rp 的常驻凭据（可发现凭据 / passkey 路径）
  *   5. 请求用户到场确认（按键），超时或拒绝即中止
- *   6. 组装 authData，对 SHA-256(authData || clientDataHash) 做 ECDSA 签名
- *   7. 输出 credential / authData / signature 三项
+ *   6. 组装 authData、签名、输出凭据与签名
+ *   7. 可发现路径且多于一条时，建立 getNextAssertion 的待取状态
  *
- * 两处刻意的取舍：
+ * 三处刻意的取舍：
  *   - options.up 显式置为 false 时返回 CTAP2_ERR_UP_REQUIRED 而不是照办。
  *     规范允许认证器不做用户到场测试，但"不按一下就能拿到签名"意味着平台上
  *     任何一个网页都能静默调用本设备。本实现从不放弃用户到场，因此选择拒绝，
- *     让平台改用 up=true 重试，而不是悄悄降级。与本文件其它地方的原则一致：
- *     宁可返回错误，也不退化成更弱的安全语义。
- *     选用 UP_REQUIRED 而非 INVALID_OPTION 有实际后果，见该分支处的说明。
- *   - 响应里不带 user 与 numberOfCredentials。前者是因为无状态设计根本不存
- *     用户信息（非可发现凭据场景下平台本来就自己知道用户是谁），后者只对
- *     可发现凭据有意义。两者都是可选字段。
+ *     让平台改用 up=true 重试，而不是悄悄降级。
+ *   - 有 allowList 的断言**不**返回 user 与 numberOfCredentials：规范只为
+ *     可发现凭据定义这两个字段，平台此时本来就自己知道用户是谁。
+ *   - 只有一条常驻凭据时不建立待取状态：平台没有"下一条"可取，建了只会让它
+ *     多发一条注定失败的 getNextAssertion。
  * 返回哪些值：
  *   - CTAP2_OK: 成功
  *   - CTAP2_ERR_MISSING_PARAMETER: 缺少 rpId / clientDataHash，或有 pinProtocol 无 pinAuth
@@ -1084,7 +1553,7 @@ static uint8_t ga_build_auth_data(const uint8_t rp_hash[CTAP2_SHA256_LEN],
  *   - CTAP2_ERR_UNSUPPORTED_OPTION: 请求带 pinAuth，但本实现未声明 clientPin
  *   - CTAP2_ERR_INVALID_OPTION: 请求 uv=true
  *   - CTAP2_ERR_UP_REQUIRED: 请求 up=false，请平台改用 up=true 重试
- *   - CTAP2_ERR_NO_CREDENTIALS: allowList 中没有本设备为该 rp 签发的凭据
+ *   - CTAP2_ERR_NO_CREDENTIALS: 没有本设备为该 rp 签发的凭据
  *   - CTAP2_ERR_OPERATION_DENIED: 用户拒绝，或未注入到场回调
  *   - CTAP2_ERR_USER_ACTION_TIMEOUT: 等待用户到场超时
  *   - CTAP2_ERR_PROCESSING: 主密钥不可用、签名失败或编码失败
@@ -1092,21 +1561,18 @@ static uint8_t ga_build_auth_data(const uint8_t rp_hash[CTAP2_SHA256_LEN],
 static uint8_t ctap2_cmd_get_assertion(const uint8_t *body, size_t body_len,
                                        uint8_t *resp, size_t cap, size_t *out_len) {
     ga_params_t p;
+    ga_hit_t    hit;
+    /* 常驻记录暂存。hit.user_* 指向这里，所以它的生命周期必须覆盖 ga_emit()。 */
+    ctap2_resident_cred_t res;
     uint8_t     mkek[CTAP2_MKEK_LEN];
-    uint8_t     priv[CTAP2_P256_SCALAR_LEN];
     uint8_t     rp_hash[CTAP2_SHA256_LEN];
-    uint8_t     auth_data[GA_AUTH_DATA_MAX];
-    uint8_t     to_sign[GA_SIGN_INPUT_MAX];
-    uint8_t     digest[CTAP2_SHA256_LEN];
-    uint8_t     sig[CTAP2_P256_SIG_LEN];   /* DER 长度可变，故另外记长度 */
-    size_t      sig_len = 0;
-
-    const uint8_t *cid     = NULL;
-    size_t         cid_len = 0;
+    uint8_t     ids[CTAP2_MAX_PENDING_ASSERTIONS][CTAP2_RESIDENT_CRED_ID_LEN];
+    uint8_t     resident_count = 0;
 
     memset(mkek, 0, sizeof(mkek));
-    memset(priv, 0, sizeof(priv));
-    memset(sig, 0, sizeof(sig));
+    memset(&hit, 0, sizeof(hit));
+    memset(&res, 0, sizeof(res));
+    memset(ids, 0, sizeof(ids));
 
     /* ---- 1. 解析与必需字段 ---- */
     uint8_t st = ga_parse(body, body_len, &p);
@@ -1161,20 +1627,43 @@ static uint8_t ctap2_cmd_get_assertion(const uint8_t *body, size_t body_len,
     }
 
     if (!ctap2_sha256(p.rp_id, p.rp_id_len, rp_hash)) {
-        memset(mkek, 0, sizeof(mkek));
+        ctap2_secure_zero(mkek, sizeof(mkek));
         return CTAP2_ERR_PROCESSING;
     }
 
     /* ---- 4. 挑选凭据（同时解出私钥）---- */
-    st = ga_select_credential(body, body_len, &p, mkek, rp_hash,
-                              &cid, &cid_len, priv);
-    memset(mkek, 0, sizeof(mkek));
+    if (p.has_allow) {
+        st = ga_select_credential(body, body_len, &p, mkek, rp_hash, &hit, &res);
+    } else {
+        st = ga_scan_resident(mkek, rp_hash, &res, ids, &resident_count);
+        if (st == CTAP2_OK) {
+            memset(&hit, 0, sizeof(hit));
+            hit.resident     = true;
+            hit.cred_id_len  = CTAP2_RESIDENT_CRED_ID_LEN;
+            memcpy(hit.cred_id, res.cred_id, CTAP2_RESIDENT_CRED_ID_LEN);
+            hit.cred_id_ptr  = hit.cred_id;
+            memcpy(hit.priv, res.priv, CTAP2_P256_SCALAR_LEN);
+
+            hit.user_id       = res.user_id;
+            hit.user_id_len   = res.user_id_len;
+            hit.user_name     = res.user_name;
+            hit.user_name_len = res.has_user_name ? res.user_name_len : 0;
+            hit.user_display  = res.user_display_name;
+            hit.user_display_len =
+                res.has_user_display_name ? res.user_display_name_len : 0;
+        }
+    }
+    ctap2_secure_zero(mkek, sizeof(mkek));
+
     if (st != CTAP2_OK) {
-        memset(priv, 0, sizeof(priv));
+        ctap2_secure_zero(&hit, sizeof(hit));
+        ctap2_secure_zero(&res, sizeof(res));
         /* 只对"确实没有"这一种情况打这条日志：结构非法的返回码另有含义，
            混在同一句话里会让人以为请求格式没问题。 */
         if (st == CTAP2_ERR_NO_CREDENTIALS) {
-            ESP_LOGW(TAG, "无可匹配凭据（allowList 中无本设备为该 rp 签发的凭据）");
+            ESP_LOGW(TAG, "无可匹配凭据（%s）",
+                     p.has_allow ? "allowList 中无本设备为该 rp 签发的凭据"
+                                 : "该 rp 在本设备上没有常驻凭据");
         }
         return st;
     }
@@ -1182,7 +1671,8 @@ static uint8_t ctap2_cmd_get_assertion(const uint8_t *body, size_t body_len,
     /* ---- 5. 用户到场 ---- */
     /* 与 MakeCredential 同理：回调缺失必须拒绝而不是放行 */
     if (!s_up_fn) {
-        memset(priv, 0, sizeof(priv));
+        ctap2_secure_zero(&hit, sizeof(hit));
+        ctap2_secure_zero(&res, sizeof(res));
         ESP_LOGE(TAG, "未注入用户到场回调，拒绝签名");
         return CTAP2_ERR_OPERATION_DENIED;
     }
@@ -1192,71 +1682,223 @@ static uint8_t ctap2_cmd_get_assertion(const uint8_t *body, size_t body_len,
         .op            = CTAP2_UP_OP_GET_ASSERTION,
         .rp_id         = p.rp_id,
         .rp_id_len     = p.rp_id_len,
-        .user_name     = NULL,      /* GetAssertion 的请求里没有用户名 */
-        .user_name_len = 0,
+        /* 可发现路径下我们其实知道是哪个账号，把它显示出来：用户需要看清
+           "我正在用哪个身份登录"，尤其在设备上有多个账号时。 */
+        .user_name     = (!p.has_allow && hit.user_name_len > 0) ? hit.user_name : NULL,
+        .user_name_len = (!p.has_allow) ? hit.user_name_len : 0,
         .timeout_ms    = CTAP2_UP_TIMEOUT_MS,
     };
     st = up_result_to_status(s_up_fn(&up_req));
     if (st != CTAP2_OK) {
-        memset(priv, 0, sizeof(priv));
+        ctap2_secure_zero(&hit, sizeof(hit));
+        ctap2_secure_zero(&res, sizeof(res));
         ESP_LOGW(TAG, "用户未确认，状态码 0x%02X", st);
         return st;
     }
 
-    /* ---- 6. authData 与签名 ---- */
-    size_t ad_len = 0;
-    st = ga_build_auth_data(rp_hash, auth_data, sizeof(auth_data), &ad_len);
+    /* ---- 6. 组装 authData 与签名 ---- */
+    ga_assert_t a;
+    memset(&a, 0, sizeof(a));
+    a.priv             = hit.priv;
+    a.rp_id_hash       = rp_hash;
+    a.client_data_hash = p.client_data_hash;
+    a.flags            = 0x01;          /* 只置 UP；UV 位留给带 PIN 的阶段 */
+    a.cred_id          = hit.cred_id_ptr;
+    a.cred_id_len      = hit.cred_id_len;
+    a.num_credentials  = -1;            /* 有 allowList 时不存在这个字段 */
+
+    if (!p.has_allow) {
+        a.user_id          = hit.user_id;
+        a.user_id_len      = hit.user_id_len;
+        a.user_name        = hit.user_name;
+        a.user_name_len    = hit.user_name_len;
+        a.user_display     = hit.user_display;
+        a.user_display_len = hit.user_display_len;
+        a.num_credentials  = resident_count;
+    }
+
+    st = ga_emit(&a, resp, cap, out_len);
+
+    ctap2_secure_zero(hit.priv, sizeof(hit.priv));
+    ctap2_secure_zero(&res, sizeof(res));
+
     if (st != CTAP2_OK) {
-        memset(priv, 0, sizeof(priv));
         return st;
     }
 
-    memcpy(to_sign, auth_data, ad_len);
-    memcpy(to_sign + ad_len, p.client_data_hash, CTAP2_SHA256_LEN);
+    /* ---- 7. 建立待取状态 ---- */
+    if (!p.has_allow && resident_count > 1) {
+        ctap2_ga_pending_t pend;
+        memset(&pend, 0, sizeof(pend));
+        pend.active = true;
+        memcpy(pend.rp_id_hash, rp_hash, CTAP2_SHA256_LEN);
+        memcpy(pend.client_data_hash, p.client_data_hash, CTAP2_SHA256_LEN);
+        pend.flags  = a.flags;
+        pend.count  = resident_count;
+        pend.next   = 1;                /* 第 0 条刚刚返回过 */
+        memcpy(pend.cred_ids, ids, sizeof(ids));
+        ctap2_ga_pending_arm(&pend, esp_timer_get_time());
+        ctap2_secure_zero(&pend, sizeof(pend));
+    }
 
-    bool ok = ctap2_sha256(to_sign, ad_len + CTAP2_SHA256_LEN, digest);
-    memset(to_sign, 0, ad_len + CTAP2_SHA256_LEN);
-    if (!ok) {
-        memset(priv, 0, sizeof(priv));
+    ESP_LOGI(TAG, "已生成断言：rp='%.*s' 凭据 %zu 字节%s%s",
+             (int)p.rp_id_len, (const char *)p.rp_id, hit.cred_id_len,
+             hit.resident ? "（常驻）" : "（无状态）",
+             (!p.has_allow && resident_count > 1) ? "，等待 getNextAssertion" : "");
+    return CTAP2_OK;
+}
+
+/**
+ * @brief 处理 authenticatorGetNextAssertion
+ *
+ * @details
+ * 传入参数：
+ *   - resp / cap: [out] 输出缓冲区及其容量
+ *   - out_len: [out] 净荷长度
+ * 做哪些处理：
+ *   1. 取待取状态；没有（取尽 / 超时 / 被其它命令清除）→ NOT_ALLOWED；
+ *   2. 依次取下一个 ID，读记录、解密、校验 cred_id 与 rpIdHash；
+ *      遇到坏记录跳过而不是整条失败——枚举时能列出它就说明当时是好的；
+ *   3. 用首条断言保存下来的 rpIdHash / clientDataHash / flags 组装并签名。
+ *      **不重新等待用户到场**：用户已经为这一次登录按过键了。
+ *
+ * 响应里只有 credential / authData / signature 三项。规范明确 getNextAssertion
+ * 不重复返回 user 与 numberOfCredentials。
+ * 返回哪些值：
+ *   - CTAP2_OK: 成功
+ *   - CTAP2_ERR_NOT_ALLOWED: 没有可取的（含全部耗尽）
+ *   - CTAP2_ERR_PROCESSING: 主密钥不可用或签名失败
+ */
+static uint8_t ctap2_cmd_get_next_assertion(uint8_t *resp, size_t cap,
+                                            size_t *out_len) {
+    const int64_t now = esp_timer_get_time();
+
+    ctap2_ga_pending_t ctx;
+    if (!ctap2_ga_pending_get(now, &ctx)) {
+        ESP_LOGW(TAG, "getNextAssertion 无待取状态（已取尽、已超时，或被其它命令清除）");
+        return CTAP2_ERR_NOT_ALLOWED;
+    }
+
+    if (!s_has_cred_store) {
+        ctap2_ga_pending_clear();
+        return CTAP2_ERR_NOT_ALLOWED;
+    }
+
+    uint8_t mkek[CTAP2_MKEK_LEN];
+    if (!s_mkek_load_fn || !s_mkek_load_fn(mkek)) {
+        ctap2_ga_pending_clear();
         return CTAP2_ERR_PROCESSING;
     }
 
-    bool signed_ok = ctap2_p256_sign(priv, digest, sig, &sig_len);
+    uint8_t st = CTAP2_ERR_NOT_ALLOWED;
+    uint8_t id[CTAP2_RESIDENT_CRED_ID_LEN];
 
-    /* 私钥的明文到此为止，后续路径不再需要 */
-    memset(priv, 0, sizeof(priv));
-    memset(digest, 0, sizeof(digest));
+    while (ctap2_ga_pending_take_next(now, id)) {
+        uint16_t slot = 0;
+        if (!ctap2_resident_id_slot(id, &slot)) {
+            continue;
+        }
 
-    if (!signed_ok) {
-        ESP_LOGE(TAG, "ECDSA 签名失败");
+        ctap2_store_record_t rec;
+        if (s_cred_store.get(s_cred_store.ctx, slot, &rec) != CTAP2_STORE_OK) {
+            continue;
+        }
+
+        ctap2_resident_cred_t res;
+        memset(&res, 0, sizeof(res));
+        if (!ctap2_resident_open(mkek, rec.blob, rec.len, slot, &res)) {
+            continue;
+        }
+        if (memcmp(res.cred_id, id, CTAP2_RESIDENT_CRED_ID_LEN) != 0 ||
+            memcmp(res.rp_id_hash, ctx.rp_id_hash, CTAP2_SHA256_LEN) != 0) {
+            ctap2_secure_zero(&res, sizeof(res));
+            continue;
+        }
+
+        ga_assert_t a;
+        memset(&a, 0, sizeof(a));
+        a.priv             = res.priv;
+        a.rp_id_hash       = ctx.rp_id_hash;
+        a.client_data_hash = ctx.client_data_hash;
+        a.flags            = ctx.flags;
+        a.cred_id          = id;
+        a.cred_id_len      = CTAP2_RESIDENT_CRED_ID_LEN;
+        a.user_id          = res.user_id;
+        a.user_id_len      = res.user_id_len;
+        a.user_name        = res.user_name;
+        a.user_name_len    = res.has_user_name ? res.user_name_len : 0;
+        a.user_display     = res.user_display_name;
+        a.user_display_len = res.has_user_display_name ? res.user_display_name_len : 0;
+        a.num_credentials  = -1;
+
+        /* 这一条用掉就结束：一次 getNextAssertion 只返回一条断言 */
+        st = ga_emit(&a, resp, cap, out_len);
+        ctap2_secure_zero(&res, sizeof(res));
+        break;
+    }
+
+    ctap2_secure_zero(mkek, sizeof(mkek));
+    ctap2_secure_zero(&ctx, sizeof(ctx));
+    ctap2_secure_zero(id, sizeof(id));
+    return st;
+}
+
+/**
+ * @brief 处理 authenticatorReset (0x07)
+ *
+ * @details
+ * 传入参数：
+ *   - resp / cap: [out] 不使用（本命令的响应没有净荷）
+ *   - out_len: [out] 恒置 0
+ * 做哪些处理：
+ *   1. 要求用户到场——**必须先确认再擦除**，绝不"先擦再问"；
+ *   2. 清空 getNextAssertion 的待取状态；
+ *   3. 清空全部常驻凭据（若注入了存储后端）。
+ *
+ * **不碰 eFuse 与 MKEK**：那是不可逆的，清掉等于让设备永久报废。
+ * **无状态凭据也不受影响**：它们的私钥自包含在平台保存的 93 字节 ID 里，
+ * 设备这边根本没有可擦的东西。平台在收到 reset 成功后通常会按 AAGUID 删掉
+ * 自己保存的凭据，但"克隆下来的旧 ID"在密码学上仍然有效——这是无状态设计
+ * 的既有性质，不能假装 reset 是"全部吊销"。
+ * 返回哪些值：
+ *   - CTAP2_OK: 已清空
+ *   - CTAP2_ERR_OPERATION_DENIED / USER_ACTION_TIMEOUT: 用户没有确认
+ *   - CTAP2_ERR_PROCESSING: 存储擦除失败
+ */
+static uint8_t ctap2_cmd_reset(uint8_t *resp, size_t cap, size_t *out_len) {
+    (void)resp;
+    (void)cap;
+    *out_len = 0;
+
+    if (!s_up_fn) {
+        ESP_LOGE(TAG, "未注入用户到场回调，拒绝 reset");
+        return CTAP2_ERR_OPERATION_DENIED;
+    }
+
+    ESP_LOGW(TAG, "收到 authenticatorReset：等待用户确认（将清除本机全部常驻凭据）");
+    const ctap2_up_request_t up_req = {
+        .op            = CTAP2_UP_OP_RESET,
+        .rp_id         = NULL,
+        .rp_id_len     = 0,
+        .user_name     = NULL,
+        .user_name_len = 0,
+        .timeout_ms    = CTAP2_UP_TIMEOUT_MS,
+    };
+    const uint8_t st = up_result_to_status(s_up_fn(&up_req));
+    if (st != CTAP2_OK) {
+        ESP_LOGW(TAG, "用户未确认 reset，状态码 0x%02X", st);
+        return st;
+    }
+
+    ctap2_ga_pending_clear();
+
+    if (s_has_cred_store &&
+        s_cred_store.erase_all(s_cred_store.ctx) != CTAP2_STORE_OK) {
+        ESP_LOGE(TAG, "清除常驻凭据失败");
         return CTAP2_ERR_PROCESSING;
     }
 
-    /* ---- 7. 响应 ---- */
-    cbor_enc_t e;
-    cbor_enc_init(&e, resp, cap);
-    cbor_enc_map_begin(&e);
-
-    cbor_enc_uint(&e, 0x01);                            /* credential */
-    cbor_enc_map_begin(&e);
-    /* 规范序按"编码后字节序"排：'id'(3 字节) 在 'type'(5 字节) 之前 */
-    cbor_enc_tstr(&e, "id");   cbor_enc_bstr(&e, cid, cid_len);
-    cbor_enc_tstr(&e, "type"); cbor_enc_tstr(&e, "public-key");
-    cbor_enc_map_end(&e);
-
-    cbor_enc_uint(&e, 0x02); cbor_enc_bstr(&e, auth_data, ad_len);
-    cbor_enc_uint(&e, 0x03); cbor_enc_bstr(&e, sig, sig_len);
-
-    cbor_enc_map_end(&e);
-
-    if (!cbor_enc_ok(&e)) {
-        ESP_LOGE(TAG, "组装 GetAssertion 响应失败（缓冲区 %zu 字节）", cap);
-        return CTAP2_ERR_PROCESSING;
-    }
-
-    *out_len = cbor_enc_len(&e);
-    ESP_LOGI(TAG, "已生成断言：rp='%.*s' 凭据 %zu 字节 签名 %zu 字节(DER)",
-             (int)p.rp_id_len, (const char *)p.rp_id, cid_len, sig_len);
+    ESP_LOGW(TAG, "reset 完成：常驻凭据已清除；eFuse 主密钥与无状态凭据不受影响");
     return CTAP2_OK;
 }
 
@@ -1275,6 +1917,12 @@ uint8_t ctap2_process(const uint8_t *req, size_t req_len,
     size_t         body_len = req_len - 1;  /* GetInfo 分支会归一化它 */
 
     *resp_len = 0;
+
+    /* 除 getNextAssertion 之外的任何命令都作废待取状态：一次操作已经在做别的
+       事情了，之前那次登录的"下一条断言"必须立刻失效。见 ctap2_ga_pending.h。 */
+    if (cmd != CTAP2_CMD_GET_NEXT_ASSERTION) {
+        ctap2_abort_pending();
+    }
 
     switch (cmd) {
         case CTAP2_CMD_GET_INFO:
@@ -1299,9 +1947,27 @@ uint8_t ctap2_process(const uint8_t *req, size_t req_len,
             }
             return ctap2_cmd_get_assertion(body, body_len, resp, resp_cap, resp_len);
 
-        case CTAP2_CMD_CLIENT_PIN:
-        case CTAP2_CMD_RESET:
         case CTAP2_CMD_GET_NEXT_ASSERTION:
+            /* 规范规定本命令无参数；与 GetInfo 一样容忍部分客户端发来的空映射 */
+            if (body_len == 1 && body[0] == 0xA0) {
+                body_len = 0;
+            }
+            if (body_len != 0) {
+                return CTAP1_ERR_INVALID_LENGTH;
+            }
+            return ctap2_cmd_get_next_assertion(resp, resp_cap, resp_len);
+
+        case CTAP2_CMD_RESET:
+            /* authenticatorReset 同样无参数 */
+            if (body_len == 1 && body[0] == 0xA0) {
+                body_len = 0;
+            }
+            if (body_len != 0) {
+                return CTAP1_ERR_INVALID_LENGTH;
+            }
+            return ctap2_cmd_reset(resp, resp_cap, resp_len);
+
+        case CTAP2_CMD_CLIENT_PIN:
         case CTAP2_CMD_SELECTION:
             /* 明确不在本轮范围内 */
             return CTAP1_ERR_INVALID_COMMAND;

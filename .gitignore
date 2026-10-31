@@ -21,3 +21,4 @@ __pycache__/
 components/mkek/host_test/mkek_policy_test
 components/ctap2/host_test/cbor_host_test
 components/ctap2/host_test/text_safety_test
+components/ctap2/host_test/resident_test

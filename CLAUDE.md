@@ -6,7 +6,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ESP-IDF firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.8** desktop terminal (ESP32-S3R8, 8 MB PSRAM, 16 MB flash, 368×448 AMOLED with a **CO5300** controller, FT3168 touch behind a TCA9554 IO expander, AXP2101 PMIC, PCF85063 RTC, ES8311 codec).
 
-What the device actually does today: it is a **FIDO2 / CTAP2.1 passkey authenticator** over USB HID (`components/ctap2/`, wired to the board by `main/ctap2_glue.c`), with a touchscreen UI that shows the relying party and asks for user presence (`components/services/ui_prompt.c`). The `ClockApp` / `AIClientApp` / `LinuxMonitorApp` names still present in `components/apps/` are placeholders from the original framework scaffolding — they are registered but draw nothing and are never switched to.
+What the device actually does today: it is a **FIDO2 / CTAP2.1 passkey authenticator** over USB HID (`components/ctap2/`, wired to the board by `main/ctap2_glue.c`), with a touchscreen UI that shows the relying party and asks for user presence (`components/services/ui_prompt.c`).
+
+Credentials take **two coexisting paths, split by the `rk` option**:
+
+- `rk=false` — *stateless*. The private key is encrypted into a 93-byte credential ID that the platform stores; the device keeps nothing. `components/ctap2/ctap2_credential.c`, and its crypto uses the raw MKEK.
+- `rk=true` — *resident / discoverable*. A 16-byte ID (`0x02 ‖ slot ‖ 13 random bytes`) points at an encrypted record in the `fidocreds` NVS partition via `components/credstore/`. Records are sealed under a **separate** HKDF-derived key so neither path can invalidate the other.
+
+The two formats are distinguished **by length** (93 vs 16) — never by a type prefix on the ID, which would break every credential already sitting on a platform. `authenticatorGetNextAssertion (0x08)` and `authenticatorReset (0x07)` are implemented; `clientPin (0x06)` and built-in UV are **not**, so `GetInfo` does not declare `uv`, `clientPin` or `FIDO_2_1`. The `ClockApp` / `AIClientApp` / `LinuxMonitorApp` names still present in `components/apps/` are placeholders from the original framework scaffolding — they are registered but draw nothing and are never switched to.
 
 All documentation, log strings, and code comments are in **Simplified Chinese**. Match that when adding or editing code — do not switch to English comments.
 
@@ -64,6 +71,7 @@ Most "add a thing" tasks touch a specific list in addition to the new file:
 | App | register the instance in `apps_register_all()` (`components/apps/apps.cpp`); header in `components/apps/include/` |
 | New system event | `#define` it in `components/event_bus/include/event_bus.h` (IDs are grouped by hex block: `0x00xx` system, `0x01xx` security, `0x02xx` notification, `0x03xx` network) |
 | GPIO / bus pin | `components/board/include/board_config.h` **only** — never hardcode pins elsewhere |
+| Resident-credential store record field | `components/ctap2/priv_include/ctap2_resident.h` (format table), `ctap2_resident_codec.c` (offsets), and `components/ctap2/host_test/resident_test.c` + `resident_reference.py` (independent encoder that cross-checks the offsets). Changing the layout invalidates every stored record |
 | Vendored third-party lib | adapter in `components/third_party/`; never edit the vendored source itself |
 | Managed component (Component Manager) | `idf_component.yml` next to the component, **and** an explicit `REQUIRES` entry in its `CMakeLists.txt` so "who pulled this in" is visible without reading the manifest |
 
@@ -72,6 +80,12 @@ Most "add a thing" tasks touch a specific list in addition to the new file:
 `components/hal_layer/include/hal_layer/{wifi,imu,storage}_hal.h` declare functions but have **no `.c` files**, are absent from `components/hal_layer/CMakeLists.txt`, and are not called by `hal_init_all()`. Implementing them means creating the source, wiring it into both the CMake list and `hal_init_all()`. `components/hal_layer/hal.h` includes those headers, so they currently only compile as declarations.
 
 `usb_hal` is the exception: it **is** implemented (`components/hal_layer/usb_hal.c`), but `usb_hal_init()` is called from the CTAP2 assembly point (`main/ctap2_usb_glue.c:84`), **not** from `hal_init_all()`. The upstream report callback has to be registered before init — the host may start sending reports the instant it enumerates.
+
+CTAP2 gaps that are deliberate, not oversights:
+
+- `clientPin (0x06)` is unimplemented, so `GetInfo` reports `clientPin:false` and no `pinUvAuthProtocols`. Do **not** declare `uv:true` / `FIDO_2_1` ahead of implementing them — platforms trust the declaration and then fail on the commands it implies.
+- If `credstore_init()` fails, the assembly point simply **does not inject** the store: `GetInfo` then reports `rk:false` and `rk=true` registration is refused. The device degrades to a stateless second-factor authenticator rather than running on a half-broken store. Never make it auto-erase the partition instead.
+- Resident credentials die with the `fidocreds` partition. Stateless ones do not. `authenticatorReset` clears only the former (plus PIN state once PR2 lands) and never touches eFuse/MKEK.
 
 Other stubs that still return success while doing nothing visible:
 

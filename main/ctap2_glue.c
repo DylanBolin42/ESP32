@@ -1,8 +1,8 @@
 /**
  * @file ctap2_glue.c
- * @brief 把 CTAP2 组件接到本板的具体环境上（用户到场 + 主密钥存储）
+ * @brief 把 CTAP2 组件接到本板的具体环境上（用户到场 + 主密钥 + 常驻凭据存储）
  * @details
- * ctap2 组件刻意不认识 NVS、也不认识 GPIO——它只暴露两个函数指针（见
+ * ctap2 组件刻意不认识 NVS、也不认识 GPIO——它只暴露几组函数指针（见
  * ctap2/ctap2_env.h）。本文件就是那个"认识硬件"的地方，也是分层约束里
  * 允许认识两侧的唯一位置：它是组装点，不是某一层。
  *
@@ -32,6 +32,7 @@
 #include "hal_layer/button_hal.h"
 #include "services/UIService.h"
 
+#include "credstore/credstore.h"
 #include "mkek/mkek.h"
 
 static const char *TAG = "CTAP2_GLUE";
@@ -50,6 +51,13 @@ static const char *TAG = "CTAP2_GLUE";
    32 字节、而 ctap2 按另一个长度去读，会是运行期的静默越界。 */
 _Static_assert(MKEK_LEN == CTAP2_MASTER_KEY_LEN,
                "MKEK_LEN 与 CTAP2_MASTER_KEY_LEN 不一致");
+
+/* 存储层与协议层对"多少条、一条多大"必须完全一致：槽位数决定了 KEY_STORE_FULL
+   的边界，记录上限决定了 put 会不会把合法记录判成非法。 */
+_Static_assert(CREDSTORE_MAX_SLOTS == CTAP2_ENV_MAX_SLOTS,
+               "CREDSTORE_MAX_SLOTS 与 CTAP2_ENV_MAX_SLOTS 不一致");
+_Static_assert(CREDSTORE_RECORD_MAX == CTAP2_ENV_RECORD_MAX,
+               "CREDSTORE_RECORD_MAX 与 CTAP2_ENV_RECORD_MAX 不一致");
 
 /* ========================================================================= */
 /*                            用户到场：BOOT 按键                            */
@@ -75,9 +83,18 @@ static ctap2_up_result_t glue_user_presence(const ctap2_up_request_t *req) {
     const uint32_t timeout_ms = req->timeout_ms;
 
     ui_security_prompt_t ui = {0};
-    ui.op = (req->op == CTAP2_UP_OP_MAKE_CREDENTIAL)
-                ? UI_SECURITY_OP_MAKE_CREDENTIAL
-                : UI_SECURITY_OP_GET_ASSERTION;
+    switch (req->op) {
+        case CTAP2_UP_OP_MAKE_CREDENTIAL:
+            ui.op = UI_SECURITY_OP_MAKE_CREDENTIAL;
+            break;
+        case CTAP2_UP_OP_RESET:
+            ui.op = UI_SECURITY_OP_RESET;
+            break;
+        case CTAP2_UP_OP_GET_ASSERTION:
+        default:
+            ui.op = UI_SECURITY_OP_GET_ASSERTION;
+            break;
+    }
     ctap2_display_sanitize(req->rp_id, req->rp_id_len, ui.rp_id, sizeof(ui.rp_id),
                            &ui.rp_id_truncated);
     if (req->user_name != NULL && req->user_name_len > 0) {
@@ -229,6 +246,86 @@ static void glue_mkek_erase_legacy(void) {
 }
 
 /* ========================================================================= */
+/*                    常驻凭据存储：credstore → ctap2 适配                    */
+/* ========================================================================= */
+
+/**
+ * @brief 把 credstore 的 esp_err_t 翻译成 ctap2 的存储状态
+ *
+ * @details
+ * 传入参数：
+ *   - err: [in] esp_err_t
+ * 做哪些处理：逐一映射。特意写成 switch 而不是"非 OK 一律 IO_ERROR"：
+ *    "满了"与"读写出错"对协议层是不同的结论（前者回 KEY_STORE_FULL，
+ *    后者回 PROCESSING），混成一种会让平台给出错误的提示。
+ * 返回哪些值：对应的 ctap2_store_status_t
+ */
+static ctap2_store_status_t glue_map_store_err(esp_err_t err) {
+    switch (err) {
+        case ESP_OK:                return CTAP2_STORE_OK;
+        case ESP_ERR_NOT_FOUND:     return CTAP2_STORE_NOT_FOUND;
+        case ESP_ERR_NO_MEM:        return CTAP2_STORE_FULL;
+        case ESP_ERR_INVALID_ARG:
+        case ESP_ERR_INVALID_SIZE:  return CTAP2_STORE_INVALID_ARG;
+        default:                    return CTAP2_STORE_IO_ERROR;
+    }
+}
+
+static ctap2_store_status_t glue_store_alloc_slot(void *ctx, uint16_t *out_slot) {
+    (void)ctx;
+    if (out_slot == NULL) {
+        return CTAP2_STORE_INVALID_ARG;
+    }
+    return glue_map_store_err(credstore_alloc_slot(out_slot));
+}
+
+static ctap2_store_status_t glue_store_put(void *ctx, const ctap2_store_record_t *rec) {
+    (void)ctx;
+    if (rec == NULL) {
+        return CTAP2_STORE_INVALID_ARG;
+    }
+    return glue_map_store_err(credstore_put(rec->slot, rec->blob, rec->len));
+}
+
+static ctap2_store_status_t glue_store_get(void *ctx, uint16_t slot,
+                                           ctap2_store_record_t *out) {
+    (void)ctx;
+    if (out == NULL) {
+        return CTAP2_STORE_INVALID_ARG;
+    }
+
+    size_t len = 0;
+    const esp_err_t err = credstore_get(slot, out->blob, sizeof(out->blob), &len);
+    if (err != ESP_OK) {
+        return glue_map_store_err(err);
+    }
+
+    out->slot = slot;
+    out->len  = (uint16_t)len;
+    return CTAP2_STORE_OK;
+}
+
+static ctap2_store_status_t glue_store_remove(void *ctx, uint16_t slot) {
+    (void)ctx;
+    return glue_map_store_err(credstore_remove(slot));
+}
+
+static ctap2_store_status_t glue_store_erase_all(void *ctx) {
+    (void)ctx;
+    return glue_map_store_err(credstore_erase_all());
+}
+
+/** 常驻凭据后端。credstore 是全局单例（只有一个分区），故 ctx 用不上。 */
+static const ctap2_cred_store_t s_store_adapter = {
+    .alloc_slot = glue_store_alloc_slot,
+    .put        = glue_store_put,
+    .get        = glue_store_get,
+    .remove     = glue_store_remove,
+    .erase_all  = glue_store_erase_all,
+    .ctx        = NULL,
+};
+
+/* ========================================================================= */
 /*                                  初始化                                   */
 /* ========================================================================= */
 
@@ -281,6 +378,17 @@ esp_err_t ctap2_glue_init(void) {
 
     ctap2_set_user_presence_handler(glue_user_presence);
     ctap2_set_master_key_loader(glue_mkek_load);
+
+    /* 常驻凭据存储：挂载成功才注入。失败时**什么都不做**，设备如实退回
+       "无状态认证器"——GetInfo 报 rk=false，rk=true 的注册请求被拒。
+       这才是正确的降级：不注入比注入一个半坏的存储安全得多。 */
+    if (credstore_init() == ESP_OK) {
+        ctap2_set_credential_store(&s_store_adapter);
+        ESP_LOGI(TAG, "常驻凭据存储已接入（支持可发现凭据 / passkey）");
+    } else {
+        ESP_LOGW(TAG, "常驻凭据存储不可用：GetInfo 将报 rk=false，注册不会写设备；"
+                      "无状态凭据不受影响");
+    }
 
     /* 启动时试派生一次并打印结论：让"设备没预置好"在第一条日志里就看得见，
        而不是等浏览器报"操作失败"再回头翻日志。 */

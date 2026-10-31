@@ -220,6 +220,10 @@ static void ctaphid_handle_init(uint32_t cid, const uint8_t *p, size_t len) {
     s_rx.active = false;
     s_cancel    = false;
 
+    /* 换通道意味着主机开始了一次全新的会话：上一次登录留下的"待取下一条
+       断言"绝不能跨会话存活，否则一个已经结束的操作还能继续产出签名。 */
+    ctap2_abort_pending();
+
     uint8_t resp[17];
     memcpy(resp, p, 8);                         /* nonce 原样回送 */
     resp[8]  = (uint8_t)(new_cid >> 24);
@@ -279,7 +283,8 @@ static void ctaphid_dispatch(uint32_t cid, uint8_t cmd, const uint8_t *p, size_t
 
         case CTAPHID_CMD_CANCEL:
             /* 有在途请求时才会走到这里（在途时由 ctaphid_wait_result 接管），
-               所以此刻没有可撤销的东西。 */
+               所以此刻没有可撤销的东西——但上一次登录的待取断言仍在，清掉。 */
+            ctap2_abort_pending();
             ctaphid_send_error(cid, CTAPHID_ERR_INVALID_CMD);
             break;
 
@@ -334,6 +339,9 @@ static bool ctaphid_consume_report(const uint8_t *r, bool busy,
         if (cid == s_cid && (r[4] & CTAPHID_TYPE_INIT) &&
             (r[4] & ~CTAPHID_TYPE_INIT) == CTAPHID_CMD_CANCEL) {
             s_cancel = true;
+            /* 主机放弃的不只是正在跑的这一条，也包括上一次登录留下的待取
+               断言——撤销就是"我不要了"，没有选择性撤销这回事。 */
+            ctap2_abort_pending();
             ESP_LOGI(TAG, "收到主机的撤销请求");
             ctaphid_send_error(cid, CTAP2_ERR_KEEPALIVE_CANCEL);
         }
@@ -585,11 +593,13 @@ bool ctaphid_start(void) {
     }
 
     /* 栈大小不是随手写的：
-       - 工作线程 10KB：ctap2_process 自己就要吃掉好几 KB（authData、凭据 ID、
-         CBOR 编码器上下文，加上 mbedtls 的 ECP/GCM 上下文），这里给足余量。
+       - 工作线程 12KB：ctap2_process 自己就要吃掉好几 KB（authData、凭据 ID、
+         常驻凭据记录与载荷、CBOR 编码器上下文，加上 mbedtls 的 ECP/GCM 上下文）。
+         接入常驻凭据后单帧又多了约 900 字节（记录 + 解密载荷 + 槽位扫描），
+         原来的 10KB 余量收窄，故提到 12KB。改动后请继续看 high-water-mark 日志。
        - CTAPHID 任务 4KB：它的几个大缓冲已经改成静态（见文件上方 s_rep 那段的
          说明），剩下的局部变量都很小，4KB 足够。 */
-    if (xTaskCreate(ctap_worker_task, "ctap_worker", 10240, NULL, 5, NULL) != pdPASS) {
+    if (xTaskCreate(ctap_worker_task, "ctap_worker", 12288, NULL, 5, NULL) != pdPASS) {
         ESP_LOGE(TAG, "工作线程创建失败");
         return false;
     }

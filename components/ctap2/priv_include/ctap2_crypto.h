@@ -206,6 +206,125 @@ bool ctap2_aes256_gcm_decrypt(const uint8_t key[CTAP2_MKEK_LEN],
                               const uint8_t tag[CTAP2_GCM_TAG_LEN],
                               uint8_t *pt);
 
+/**
+ * @brief AES-256-GCM 加密（带附加认证数据）
+ *
+ * @details
+ * 传入参数：
+ *   - key:     [in] 32 字节密钥
+ *   - iv:      [in] 12 字节 IV
+ *   - aad / aad_len: [in] 附加认证数据（不加密但参与认证）
+ *   - pt / pt_len:   [in] 明文
+ *   - ct:      [out] 密文输出，长度与明文相同
+ *   - tag:     [out] 16 字节认证标签
+ * 做哪些处理：与 ctap2_aes256_gcm_encrypt 相同，只是把 aad 也纳入认证范围。
+ * 返回哪些值：
+ *   - true:  成功
+ *   - false: 参数非法或 mbedtls 报错
+ *
+ * @note 单独提供而不是给现有两个函数加参数，是为了让无状态凭据那条路径的
+ *       调用点一字不改——它已经在平台上产生了实际数据，签名变了就得一起改
+ *       凭据 ID 的封装代码，而那是本项目最不该动的文件。
+ */
+bool ctap2_aes256_gcm_encrypt_aad(const uint8_t key[CTAP2_MKEK_LEN],
+                                  const uint8_t iv[CTAP2_GCM_IV_LEN],
+                                  const uint8_t *aad, size_t aad_len,
+                                  const uint8_t *pt, size_t pt_len,
+                                  uint8_t *ct, uint8_t tag[CTAP2_GCM_TAG_LEN]);
+
+/**
+ * @brief AES-256-GCM 认证解密（带附加认证数据）
+ *
+ * @details
+ * 传入参数：
+ *   - key / iv: [in] 密钥与 IV
+ *   - aad / aad_len: [in] 附加认证数据
+ *   - ct / ct_len:   [in] 密文
+ *   - tag:     [in] 16 字节标签
+ *   - pt:      [out] 明文输出
+ * 做哪些处理：aad 与密文一起参与认证；任何一方被改动都会失败。
+ * 返回哪些值：
+ *   - true:  解密且认证通过
+ *   - false: 认证失败或参数非法
+ */
+bool ctap2_aes256_gcm_decrypt_aad(const uint8_t key[CTAP2_MKEK_LEN],
+                                  const uint8_t iv[CTAP2_GCM_IV_LEN],
+                                  const uint8_t *aad, size_t aad_len,
+                                  const uint8_t *ct, size_t ct_len,
+                                  const uint8_t tag[CTAP2_GCM_TAG_LEN],
+                                  uint8_t *pt);
+
+/**
+ * @brief 计算 HMAC-SHA256
+ *
+ * @details
+ * 传入参数：
+ *   - key / key_len: [in] 密钥（长度可为 0 到 任意，HMAC 会自行处理长短密钥）
+ *   - msg / msg_len: [in] 消息
+ *   - out: [out] 32 字节输出
+ * 做哪些处理：调用 mbedtls_md_hmac。
+ * 返回哪些值：
+ *   - true:  成功
+ *   - false: 参数非法或 mbedtls 报错
+ */
+bool ctap2_hmac_sha256(const uint8_t *key, size_t key_len,
+                       const uint8_t *msg, size_t msg_len,
+                       uint8_t out[CTAP2_SHA256_LEN]);
+
+/**
+ * @brief HKDF-SHA256（RFC 5869），输出不超过 32 字节
+ *
+ * @details
+ * 传入参数：
+ *   - ikm / ikm_len:   [in] 输入密钥材料
+ *   - salt / salt_len: [in] 盐
+ *   - info / info_len: [in] 上下文/应用信息（长度 ≤ 64）
+ *   - out / out_len:   [out] 输出（out_len ≤ 32）
+ * 做哪些处理：
+ *   1. Extract：PRK = HMAC-SHA256(key = salt, msg = ikm)
+ *   2. Expand ：out = HMAC-SHA256(key = PRK, msg = info || 0x01)
+ *   由于 out_len ≤ 32，Expand 只需要一个块，不需要循环。
+ * 返回哪些值：
+ *   - true:  成功
+ *   - false: 参数非法（out_len 为 0 或 > 32，info_len > 64）或 HMAC 失败
+ *
+ * @note IDF 默认未启用 CONFIG_MBEDTLS_HKDF_C，但 MBEDTLS_MD_C 是无条件开启的，
+ *       所以这里用 mbedtls_md_hmac 自己拼，不为一个 KDF 去改 sdkconfig。
+ */
+bool ctap2_hkdf_sha256(const uint8_t *ikm, size_t ikm_len,
+                       const uint8_t *salt, size_t salt_len,
+                       const uint8_t *info, size_t info_len,
+                       uint8_t *out, size_t out_len);
+
+/**
+ * @brief 常数时间比较
+ *
+ * @details
+ * 传入参数：
+ *   - a / b: [in] 待比较的两段字节
+ *   - n:     [in] 长度
+ * 做哪些处理：逐字节异或后按位或，**不提前返回**。比较密钥、PIN 摘要、
+ *            认证标签时必须用它，普通 memcmp 会从耗时上泄漏"前几个字节对了"。
+ * 返回哪些值：
+ *   - true:  两段相等
+ *   - false: 不等，或任一指针为 NULL
+ */
+bool ctap2_consttime_eq(const uint8_t *a, const uint8_t *b, size_t n);
+
+/**
+ * @brief 安全清零
+ *
+ * @details
+ * 传入参数：
+ *   - p: [in,out] 待清零的缓冲（可为 NULL）
+ *   - n: [in] 字节数
+ * 做哪些处理：用 volatile 写逐字节清零，并加编译屏障。普通的 memset 在
+ *            编译器判定"这块内存之后不再被读取"时**允许被优化掉**，
+ *            私钥、PIN、pinToken 的清零不能依赖它。
+ * 返回哪些值：无
+ */
+void ctap2_secure_zero(void *p, size_t n);
+
 #ifdef __cplusplus
 }
 #endif
