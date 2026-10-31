@@ -1,8 +1,8 @@
 /**
  * @file ctap2_glue.c
- * @brief 把 CTAP2 组件接到本板的具体环境上（用户到场 + 主密钥存储）
+ * @brief 把 CTAP2 组件接到本板的具体环境上（用户到场 + 主密钥 + 常驻凭据存储）
  * @details
- * ctap2 组件刻意不认识 NVS、也不认识 GPIO——它只暴露两个函数指针（见
+ * ctap2 组件刻意不认识 NVS、也不认识 GPIO——它只暴露几组函数指针（见
  * ctap2/ctap2_env.h）。本文件就是那个"认识硬件"的地方，也是分层约束里
  * 允许认识两侧的唯一位置：它是组装点，不是某一层。
  *
@@ -32,6 +32,7 @@
 #include "hal_layer/button_hal.h"
 #include "services/UIService.h"
 
+#include "credstore/credstore.h"
 #include "mkek/mkek.h"
 
 static const char *TAG = "CTAP2_GLUE";
@@ -50,6 +51,13 @@ static const char *TAG = "CTAP2_GLUE";
    32 字节、而 ctap2 按另一个长度去读，会是运行期的静默越界。 */
 _Static_assert(MKEK_LEN == CTAP2_MASTER_KEY_LEN,
                "MKEK_LEN 与 CTAP2_MASTER_KEY_LEN 不一致");
+
+/* 存储层与协议层对"多少条、一条多大"必须完全一致：槽位数决定了 KEY_STORE_FULL
+   的边界，记录上限决定了 put 会不会把合法记录判成非法。 */
+_Static_assert(CREDSTORE_MAX_SLOTS == CTAP2_ENV_MAX_SLOTS,
+               "CREDSTORE_MAX_SLOTS 与 CTAP2_ENV_MAX_SLOTS 不一致");
+_Static_assert(CREDSTORE_RECORD_MAX == CTAP2_ENV_RECORD_MAX,
+               "CREDSTORE_RECORD_MAX 与 CTAP2_ENV_RECORD_MAX 不一致");
 
 /* ========================================================================= */
 /*                            用户到场：BOOT 按键                            */
@@ -75,9 +83,18 @@ static ctap2_up_result_t glue_user_presence(const ctap2_up_request_t *req) {
     const uint32_t timeout_ms = req->timeout_ms;
 
     ui_security_prompt_t ui = {0};
-    ui.op = (req->op == CTAP2_UP_OP_MAKE_CREDENTIAL)
-                ? UI_SECURITY_OP_MAKE_CREDENTIAL
-                : UI_SECURITY_OP_GET_ASSERTION;
+    switch (req->op) {
+        case CTAP2_UP_OP_MAKE_CREDENTIAL:
+            ui.op = UI_SECURITY_OP_MAKE_CREDENTIAL;
+            break;
+        case CTAP2_UP_OP_RESET:
+            ui.op = UI_SECURITY_OP_RESET;
+            break;
+        case CTAP2_UP_OP_GET_ASSERTION:
+        default:
+            ui.op = UI_SECURITY_OP_GET_ASSERTION;
+            break;
+    }
     ctap2_display_sanitize(req->rp_id, req->rp_id_len, ui.rp_id, sizeof(ui.rp_id),
                            &ui.rp_id_truncated);
     if (req->user_name != NULL && req->user_name_len > 0) {
@@ -229,6 +246,106 @@ static void glue_mkek_erase_legacy(void) {
 }
 
 /* ========================================================================= */
+/*                    常驻凭据存储：credstore → ctap2 适配                    */
+/* ========================================================================= */
+
+/**
+ * @brief 把 credstore 的 esp_err_t 翻译成 ctap2 的存储状态
+ *
+ * @details
+ * 传入参数：
+ *   - err: [in] esp_err_t
+ * 做哪些处理：逐一映射。特意写成 switch 而不是"非 OK 一律 IO_ERROR"：
+ *    "满了"与"读写出错"对协议层是不同的结论（前者回 KEY_STORE_FULL，
+ *    后者回 PROCESSING），混成一种会让平台给出错误的提示。
+ * 返回哪些值：对应的 ctap2_store_status_t
+ */
+static ctap2_store_status_t glue_map_store_err(esp_err_t err) {
+    switch (err) {
+        case ESP_OK:                return CTAP2_STORE_OK;
+        case ESP_ERR_NOT_FOUND:     return CTAP2_STORE_NOT_FOUND;
+        case ESP_ERR_NO_MEM:        return CTAP2_STORE_FULL;
+        case ESP_ERR_INVALID_ARG:
+        case ESP_ERR_INVALID_SIZE:  return CTAP2_STORE_INVALID_ARG;
+        default:                    return CTAP2_STORE_IO_ERROR;
+    }
+}
+
+static ctap2_store_status_t glue_store_alloc_slot(void *ctx, uint16_t *out_slot) {
+    (void)ctx;
+    if (out_slot == NULL) {
+        return CTAP2_STORE_INVALID_ARG;
+    }
+    return glue_map_store_err(credstore_alloc_slot(out_slot));
+}
+
+static ctap2_store_status_t glue_store_put(void *ctx, const ctap2_store_record_t *rec) {
+    (void)ctx;
+    if (rec == NULL) {
+        return CTAP2_STORE_INVALID_ARG;
+    }
+    return glue_map_store_err(credstore_put(rec->slot, rec->blob, rec->len));
+}
+
+static ctap2_store_status_t glue_store_get(void *ctx, uint16_t slot,
+                                           ctap2_store_record_t *out) {
+    (void)ctx;
+    if (out == NULL) {
+        return CTAP2_STORE_INVALID_ARG;
+    }
+
+    size_t len = 0;
+    const esp_err_t err = credstore_get(slot, out->blob, sizeof(out->blob), &len);
+    if (err != ESP_OK) {
+        return glue_map_store_err(err);
+    }
+
+    out->slot = slot;
+    out->len  = (uint16_t)len;
+    return CTAP2_STORE_OK;
+}
+
+static ctap2_store_status_t glue_store_remove(void *ctx, uint16_t slot) {
+    (void)ctx;
+    return glue_map_store_err(credstore_remove(slot));
+}
+
+static ctap2_store_status_t glue_store_erase_all(void *ctx) {
+    (void)ctx;
+    return glue_map_store_err(credstore_erase_all());
+}
+
+/**
+ * @brief 常驻凭据存储当前是否真的能用
+ *
+ * @details
+ * 传入参数：
+ *   - ctx: [in] 未使用
+ * 做哪些处理：返回 credstore 自己维护的就绪标志。
+ * 返回哪些值：
+ *   - true:  可以读写常驻凭据
+ *   - false: 分区没挂上（需要重建 / 分区表缺项 / 初始化失败）
+ * @note 这个回调是"能读能写吗"，不是"要不要接上"。后端始终接上（见下方
+ *       ctap2_glue_init），好让 authenticatorReset 在存储坏掉时仍能擦掉
+ *       那批读不出来的记录。
+ */
+static bool glue_store_is_usable(void *ctx) {
+    (void)ctx;
+    return credstore_is_ready();
+}
+
+/** 常驻凭据后端。credstore 是全局单例（只有一个分区），故 ctx 用不上。 */
+static const ctap2_cred_store_t s_store_adapter = {
+    .alloc_slot = glue_store_alloc_slot,
+    .put        = glue_store_put,
+    .get        = glue_store_get,
+    .remove     = glue_store_remove,
+    .erase_all  = glue_store_erase_all,
+    .is_usable  = glue_store_is_usable,
+    .ctx        = NULL,
+};
+
+/* ========================================================================= */
 /*                                  初始化                                   */
 /* ========================================================================= */
 
@@ -281,6 +398,22 @@ esp_err_t ctap2_glue_init(void) {
 
     ctap2_set_user_presence_handler(glue_user_presence);
     ctap2_set_master_key_loader(glue_mkek_load);
+
+    /* 常驻凭据存储：**无论挂载成败都接上**。可不可用由后端自己回答
+       （glue_store_is_usable），协议层据此报 rk=false、拒绝 rk=true 的注册。
+       这样做而不是"挂载失败就不注入"，是为了让 authenticatorReset 在存储
+       坏掉时仍能到达它：那批记录读不出来，但还躺在分区里，而 reset 是唯一
+       能清掉它们的手段。 */
+    const esp_err_t store_err = credstore_init();
+    ctap2_set_credential_store(&s_store_adapter);
+
+    if (store_err == ESP_OK) {
+        ESP_LOGI(TAG, "常驻凭据存储已接入（支持可发现凭据 / passkey）");
+    } else {
+        ESP_LOGW(TAG, "常驻凭据存储不可用(%s)：GetInfo 将报 rk=false，注册不会写设备；"
+                      "无状态凭据不受影响，authenticatorReset 仍可清除残留记录",
+                 esp_err_to_name(store_err));
+    }
 
     /* 启动时试派生一次并打印结论：让"设备没预置好"在第一条日志里就看得见，
        而不是等浏览器报"操作失败"再回头翻日志。 */

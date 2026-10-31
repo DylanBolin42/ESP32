@@ -74,6 +74,8 @@ eFuse 读保护之后，**没有任何软件手段能废掉本设备已签发的
 
 这是刻意选的。代价是失去 `authenticatorReset` 那一类能力；换来的是**凭据不可能被静默丢失**——第 3.1 节那个缺陷从根上不再可能发生。对一台无状态认证器来说，"重置"本来也就无法收回平台一侧已保存的凭据，实际价值有限。
 
+> **已被推翻（2026-10-31）**：设备有了常驻凭据（passkey）之后，reset 第一次有了实际内容——它清空设备上的常驻凭据与 PIN 状态，而**仍然不碰 eFuse 与 MKEK**。所以本条真正守住的部分（MKEK 不可重置）依然有效，被推翻的只是"不做 `authenticatorReset`"这一句。见 [`2026-10-31-passkey-resident-and-pin-design.md`](2026-10-31-passkey-resident-and-pin-design.md) §3.7 与第 6 节。
+
 ### 4.3 失效行为：不可用，而不是悄悄降级
 
 **eFuse 中没有可用的 HMAC_UP 密钥时，认证器拒绝签发凭据、拒绝签名**，而不是退回使用随机密钥或弱密钥。
@@ -245,8 +247,11 @@ Secure Boot 是**叠加**的，不改变本设计；它自身也不可逆（烧�
 ## 9. 非目标
 
 - Secure Boot、flash 加密、NVS 加密（8.1、8.3 已说明为何不顺手带入）。
-- PIN / 用户验证（`clientPin`）。当前 `GetInfo` 声明不支持，维持现状。
-- `authenticatorReset`（4.2 已说明为何不做）。
+- ~~PIN / 用户验证（`clientPin`）。当前 `GetInfo` 声明不支持，维持现状。~~
+- ~~`authenticatorReset`（4.2 已说明为何不做）。~~
+
+> **上面两项已被推翻（2026-10-31）**：两者都在 [`2026-10-31-passkey-resident-and-pin-design.md`](2026-10-31-passkey-resident-and-pin-design.md) 里实现或排期。
+> 该文件同时把本 spec §8.4「不防拿到设备后直接使用它」列为 PR2 落地后会被改善的一项。
 - 签名计数器（无状态设计的既有取舍，见 `ctap2_credential.h`）。
 
 ---

@@ -123,6 +123,22 @@ void cbor_enc_bstr(cbor_enc_t *e, const uint8_t *p, size_t n);
 void cbor_enc_tstr(cbor_enc_t *e, const char *s);
 
 /**
+ * @brief 写入一个文本串（按长度，不要求 NUL 结尾）
+ *
+ * @details
+ * 传入参数：
+ *   - e: [in,out] 编码器上下文
+ *   - p: [in] 文本字节（n 为 0 时可为 NULL）
+ *   - n: [in] 字节数
+ * 做哪些处理：与 cbor_enc_tstr 相同，但不扫描 NUL 结尾。
+ *
+ * 需要它的地方是"原样回给平台"的数据：user.name / user.displayName 是平台
+ * 注册时送来的字节，可能含内嵌 NUL，也不保证在我们这边有结尾符。用 strlen
+ * 会把它们截短，用本函数才能一字不差地写回去。
+ */
+void cbor_enc_tstr_n(cbor_enc_t *e, const uint8_t *p, size_t n);
+
+/**
  * @brief 写入一个布尔值
  *
  * @details

@@ -2,6 +2,13 @@
 
 本工程是基于 **ESP-IDF** 的高可扩展、高模块化 ESP32-S3 固件架构项目，专门针对 **Waveshare ESP32-S3-Touch-AMOLED-1.8** 硬件平台设计。
 
+它当前的**实际用途**是一台 **FIDO2 / CTAP2.1 passkey 认证器**，走 USB HID，屏幕上显示请求方站点并等待用户到场确认。凭据分两条路径并存：
+
+- **无状态**（`rk=false`）：私钥加密后放进 93 字节的 credential ID 交平台保存，设备上不留任何凭据；
+- **常驻 / 可发现**（`rk=true`）：记录加密后写入独立的 `fidocreds` 分区，支持不输用户名的一键登录（`GetInfo` 报 `rk:true`）。
+
+用户验证（`clientPin` / 设备端 PIN）**尚未实现**，因此本设备目前仍只能作为第二因子或 `UV=preferred` 场景下的 passkey 使用。设计依据见 [`docs/superpowers/specs/2026-10-31-passkey-resident-and-pin-design.md`](docs/superpowers/specs/2026-10-31-passkey-resident-and-pin-design.md)。
+
 ---
 
 ## 1. 硬件平台与管脚定义 (Hardware Pinout)
@@ -86,6 +93,7 @@ firmware/
     ├── hal_layer/                  # [C] 统一外设 HAL 接口与 Driver 对接缝合
     ├── ctap2/                      # [C] FIDO2/CTAP2.1 协议核心、CBOR 编解码、CTAPHID 传输
     ├── mkek/                       # [C] 设备主密钥：纯策略层 + eFuse/HMAC 后端层
+    ├── credstore/                  # [C] 常驻凭据的持久化后端（独立 NVS 分区 fidocreds，只搬字节）
     ├── event_bus/                  # [C/C++] 全局统一事件发布/订阅中心 (Pub/Sub)
     ├── services/                   # [C++] 业务服务层 (UIService, NotificationService 等) 与界面实现 ui_prompt.c
     ├── app_framework/              # [C++] App 纯虚基类与 AppManager 生命周期调度器
@@ -104,6 +112,10 @@ MKEK = HMAC-SHA256(eFuse BLOCK_KEY5, "ctap2-mkek-v1")
 ```
 
 **未完成预置的设备会拒绝签发凭据与签名**（`GetInfo` 仍会应答，便于诊断）。
+
+常驻凭据**不直接用 MKEK 加密**：由 MKEK 经 HKDF-SHA256 派生一把只用于存储的密钥（域分离），
+`ctap2_credential.c` 的无状态路径仍然使用裸 MKEK——平台上已保存的凭据 ID 因此继续有效。
+两条路径的密钥若混用，任何一侧换密钥或换格式都会让另一侧失效。
 预置仪式与验收流程见 [`docs/mkek-provisioning.md`](docs/mkek-provisioning.md)，
 设计依据见 [`docs/superpowers/specs/2026-10-03-mkek-hardening-design.md`](docs/superpowers/specs/2026-10-03-mkek-hardening-design.md)。
 
@@ -185,3 +197,8 @@ LVGL **9.6** 由 IDF 组件管理器引入（`components/services/idf_component.
 | `factory` | `0x10000` | **4 MB** | 应用；接入 LVGL 后固件已超过 1 MB，原 1 MB 分区放不下 |
 | `ctaplog` | `0x410000` | 64 KB | 日志镜像，USB 起不来时可脱离设备读出 |
 | `coredump` | `0x420000` | 64 KB | panic 现场，事后 `idf.py coredump-info` 解调用栈 |
+| `fidocreds` | `0x430000` | 512 KB | 常驻凭据（passkey），每槽一条加密记录，上限 64 条 |
+
+> `fidocreds` 是后加的，**没有移动上面任何一块的偏移**——`nvs` 必须留在 `0x9000`，
+> 否则已刷过的设备会丢掉原有的 NVS 内容。擦除该分区等于**永久删除全部 passkey**；
+> 无状态凭据不受影响（它们不在设备上）。

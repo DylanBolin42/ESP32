@@ -198,6 +198,29 @@ static void ring_draw_cb(lv_event_t *e) {
 }
 
 /**
+ * @brief 取弹窗顶部那行操作类型的文案
+ *
+ * @details
+ * 传入参数：
+ *   - op: [in] 操作类型
+ * 做哪些处理：三种操作必须显示成三句不同的话。注册与登录的风险本来就不同，
+ *            reset 更是不可撤销——把它们混成同一句话，等于让用户在不知情的
+ *            情况下按下"清除全部通行密钥"。
+ * 返回哪些值：静态字符串
+ */
+static const char *op_title(ui_security_op_t op) {
+    switch (op) {
+        case UI_SECURITY_OP_MAKE_CREDENTIAL:
+            return "REGISTER NEW PASSKEY";
+        case UI_SECURITY_OP_RESET:
+            return "ERASE ALL PASSKEYS";
+        case UI_SECURITY_OP_GET_ASSERTION:
+        default:
+            return "SIGN IN";
+    }
+}
+
+/**
  * @brief 创建弹窗界面
  *
  * @details
@@ -215,29 +238,40 @@ static void prompt_create(const ui_security_prompt_t *p) {
 
     /* 上：操作类型（小字）+ 网站名（主体） */
     lv_obj_t *op = lv_label_create(s_prompt_screen);
-    lv_label_set_text(op, p->op == UI_SECURITY_OP_MAKE_CREDENTIAL
-                              ? "REGISTER NEW PASSKEY" : "SIGN IN");
+    lv_label_set_text(op, op_title(p->op));
     lv_obj_set_style_text_font(op, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(op, lv_color_hex(COLOR_ACCENT), 0);
     lv_obj_align(op, LV_ALIGN_TOP_MID, 0, 34);
 
-    lv_obj_t *site = lv_label_create(s_prompt_screen);
-    char site_text[132];
-    lv_snprintf(site_text, sizeof(site_text), "%s%s",
-                p->rp_id, p->rp_id_truncated ? "..." : "");
-    lv_label_set_text(site, site_text);
-    lv_obj_set_style_text_font(site, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_color(site, lv_color_hex(COLOR_TEXT), 0);
-    lv_obj_set_style_text_align(site, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(site, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_width(site, BOARD_LCD_WIDTH - 64);
-    lv_obj_align(site, LV_ALIGN_TOP_MID, 0, 60);
+    /* 网站名：reset 没有 rpId，这一行就不建，免得留一条空白 */
+    if (p->rp_id[0] != '\0') {
+        lv_obj_t *site = lv_label_create(s_prompt_screen);
+        char site_text[132];
+        lv_snprintf(site_text, sizeof(site_text), "%s%s",
+                    p->rp_id, p->rp_id_truncated ? "..." : "");
+        lv_label_set_text(site, site_text);
+        lv_obj_set_style_text_font(site, &lv_font_montserrat_28, 0);
+        lv_obj_set_style_text_color(site, lv_color_hex(COLOR_TEXT), 0);
+        lv_obj_set_style_text_align(site, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(site, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_width(site, BOARD_LCD_WIDTH - 64);
+        lv_obj_align(site, LV_ALIGN_TOP_MID, 0, 60);
+    }
 
     /* 中：网站图标。真实 favicon 需要联网或桌面端伴随程序，这里用
        Twemoji 地球作为通用图标（彩色、不依赖外部输入）。 */
     lv_obj_t *icon = lv_image_create(s_prompt_screen);
     lv_image_set_src(icon, &ui_img_globe);
     lv_obj_align(icon, LV_ALIGN_CENTER, 0, -16);
+
+    /* reset 是不可撤销的，必须有一行看得见的后果说明 */
+    if (p->op == UI_SECURITY_OP_RESET) {
+        lv_obj_t *warn = lv_label_create(s_prompt_screen);
+        lv_label_set_text(warn, "THIS CANNOT BE UNDONE");
+        lv_obj_set_style_text_font(warn, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(warn, lv_color_hex(COLOR_FAIL), 0);
+        lv_obj_align(warn, LV_ALIGN_CENTER, 0, 48);
+    }
 
     /* 下：用户名 */
     if (p->has_user_name) {
@@ -261,6 +295,14 @@ static void prompt_create(const ui_security_prompt_t *p) {
     lv_obj_set_style_border_color(track, lv_color_hex(COLOR_TRACK), 0);
     lv_obj_set_style_radius(track, RING_RADIUS, 0);
     lv_obj_set_scrollable(track, false);
+    /* lv_obj_create() 造出来的对象默认**可点击**，而这两个都是铺满全屏的
+       纯装饰层，且创建在内容之后、位于最上层。今天没有按钮所以无害，
+       一旦加入可点的控件（PIN 键盘），它们会静默吞掉所有点击——
+       表现为"键盘完全没反应"，很容易被误判成驱动问题。
+       lv_obj_remove_style_all() 只清样式，**不清 LV_OBJ_FLAG_CLICKABLE**，
+       所以必须用 lv_obj_set_clickable(obj, false) 单独关掉。
+       （LVGL 9.6 已弃用 lv_obj_remove_flag，改用专门的分项 setter。） */
+    lv_obj_set_clickable(track, false);
 
     s_ring_layer = lv_obj_create(s_prompt_screen);
     lv_obj_remove_style_all(s_ring_layer);
@@ -269,6 +311,7 @@ static void prompt_create(const ui_security_prompt_t *p) {
     lv_obj_set_style_bg_opa(s_ring_layer, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_ring_layer, 0, 0);
     lv_obj_set_scrollable(s_ring_layer, false);
+    lv_obj_set_clickable(s_ring_layer, false);
     lv_obj_add_event_cb(s_ring_layer, ring_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
 
     ring_build_path();

@@ -285,11 +285,23 @@ void cbor_enc_tstr(cbor_enc_t *e, const char *s) {
         e->err = true;
         return;
     }
-    size_t  n  = strlen(s);
+    cbor_enc_tstr_n(e, (const uint8_t *)s, strlen(s));
+}
+
+void cbor_enc_tstr_n(cbor_enc_t *e, const uint8_t *p, size_t n) {
+    if (e->err) {
+        return;
+    }
+    if (n > 0 && !p) {
+        e->err = true;
+        return;
+    }
     uint8_t head[9];
     size_t  hn = cbor_encode_head(head, 3, (uint64_t)n);
     enc_append(e, head, hn);
-    enc_append(e, (const uint8_t *)s, n);
+    if (n > 0) {
+        enc_append(e, p, n);
+    }
     enc_note_item(e);
 }
 

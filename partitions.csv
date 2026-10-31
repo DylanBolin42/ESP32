@@ -19,3 +19,10 @@ phy_init,   data, phy,      0xf000,   0x1000,
 factory,    app,  factory,  0x10000,  0x400000,
 ctaplog,    data, 0x40,     0x410000, 0x10000,
 coredump,   data, coredump, 0x420000, 0x10000,
+# fidocreds 常驻凭据（passkey）与 PIN 状态。独立分区而不是塞进 nvs 的理由：
+#   - nvs 只有 24 KiB，且主密钥的历史清理逻辑依赖它的既有内容，不该被搅动；
+#   - 常驻凭据要独立"清空"（authenticatorReset），分区粒度擦除最干净。
+# 偏移取在 coredump 之后，**不移动任何现有分区**——已经刷过机的设备升级时
+# 只重刷分区表与 app 即可，nvs / phy_init / factory 全在原地。
+# 512 KiB = 128 页。64 条凭据每条约 384 字节，容量有 20 倍余量。
+fidocreds,  data, nvs,      0x430000, 0x80000,

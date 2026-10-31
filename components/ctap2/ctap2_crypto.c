@@ -17,6 +17,7 @@
 #include "mbedtls/ecp.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/gcm.h"
+#include "mbedtls/md.h"
 #include "mbedtls/sha256.h"
 
 static const char *TAG = "CTAP2_CRYPTO";
@@ -331,4 +332,152 @@ bool ctap2_aes256_gcm_decrypt(const uint8_t key[CTAP2_MKEK_LEN],
     }
 
     return true;
+}
+
+bool ctap2_aes256_gcm_encrypt_aad(const uint8_t key[CTAP2_MKEK_LEN],
+                                  const uint8_t iv[CTAP2_GCM_IV_LEN],
+                                  const uint8_t *aad, size_t aad_len,
+                                  const uint8_t *pt, size_t pt_len,
+                                  uint8_t *ct, uint8_t tag[CTAP2_GCM_TAG_LEN]) {
+    if (!key || !iv || !pt || !ct || !tag) {
+        return false;
+    }
+    if (aad == NULL && aad_len != 0) {
+        return false;
+    }
+
+    if (mbedtls_gcm_setkey(&s_gcm, MBEDTLS_CIPHER_ID_AES, key,
+                           CTAP2_MKEK_LEN * 8) != 0) {
+        ESP_LOGE(TAG, "GCM 设置密钥失败");
+        return false;
+    }
+
+    if (mbedtls_gcm_crypt_and_tag(&s_gcm, MBEDTLS_GCM_ENCRYPT, pt_len,
+                                  iv, CTAP2_GCM_IV_LEN,
+                                  aad, aad_len,
+                                  pt, ct,
+                                  CTAP2_GCM_TAG_LEN, tag) != 0) {
+        ESP_LOGE(TAG, "GCM 加密（带 AAD）失败");
+        return false;
+    }
+
+    return true;
+}
+
+bool ctap2_aes256_gcm_decrypt_aad(const uint8_t key[CTAP2_MKEK_LEN],
+                                  const uint8_t iv[CTAP2_GCM_IV_LEN],
+                                  const uint8_t *aad, size_t aad_len,
+                                  const uint8_t *ct, size_t ct_len,
+                                  const uint8_t tag[CTAP2_GCM_TAG_LEN],
+                                  uint8_t *pt) {
+    if (!key || !iv || !ct || !tag || !pt) {
+        return false;
+    }
+    if (aad == NULL && aad_len != 0) {
+        return false;
+    }
+
+    if (mbedtls_gcm_setkey(&s_gcm, MBEDTLS_CIPHER_ID_AES, key,
+                           CTAP2_MKEK_LEN * 8) != 0) {
+        ESP_LOGE(TAG, "GCM 设置密钥失败");
+        return false;
+    }
+
+    if (mbedtls_gcm_auth_decrypt(&s_gcm, ct_len,
+                                 iv, CTAP2_GCM_IV_LEN,
+                                 aad, aad_len,
+                                 tag, CTAP2_GCM_TAG_LEN,
+                                 ct, pt) != 0) {
+        /* 认证失败是正常拒绝路径（记录被篡改或主密钥已变），不刷日志 */
+        return false;
+    }
+
+    return true;
+}
+
+bool ctap2_hmac_sha256(const uint8_t *key, size_t key_len,
+                       const uint8_t *msg, size_t msg_len,
+                       uint8_t out[CTAP2_SHA256_LEN]) {
+    if (!key || !out) {
+        return false;
+    }
+    if (msg == NULL && msg_len != 0) {
+        return false;
+    }
+
+    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (md == NULL) {
+        ESP_LOGE(TAG, "取 SHA-256 的 mbedtls_md_info 失败");
+        return false;
+    }
+
+    return mbedtls_md_hmac(md, key, key_len, msg, msg_len, out) == 0;
+}
+
+bool ctap2_hkdf_sha256(const uint8_t *ikm, size_t ikm_len,
+                       const uint8_t *salt, size_t salt_len,
+                       const uint8_t *info, size_t info_len,
+                       uint8_t *out, size_t out_len) {
+    /* info 的上限 64 是跟着本文件里那条单块 Expand 的实现走的：把所有 info
+       拷进栈上固定的 65 字节缓冲，最后一个字节留给计数器 0x01。 */
+    if (!ikm || !salt || !out || out_len == 0 || out_len > CTAP2_SHA256_LEN) {
+        return false;
+    }
+    if (info == NULL && info_len != 0) {
+        return false;
+    }
+    if (info_len > 64) {
+        return false;
+    }
+
+    uint8_t prk[CTAP2_SHA256_LEN];
+    uint8_t t[CTAP2_SHA256_LEN];
+    uint8_t msg[65];
+
+    /* Extract：盐当 HMAC 的密钥，输入密钥材料当消息 */
+    if (!ctap2_hmac_sha256(salt, salt_len, ikm, ikm_len, prk)) {
+        return false;
+    }
+
+    if (info_len > 0) {
+        memcpy(msg, info, info_len);
+    }
+    msg[info_len] = 0x01;   /* Expand 的块计数器 */
+
+    const bool ok = ctap2_hmac_sha256(prk, sizeof(prk), msg, info_len + 1, t);
+
+    ctap2_secure_zero(prk, sizeof(prk));
+    ctap2_secure_zero(msg, sizeof(msg));
+
+    if (!ok) {
+        return false;
+    }
+
+    memcpy(out, t, out_len);
+    ctap2_secure_zero(t, sizeof(t));
+    return true;
+}
+
+bool ctap2_consttime_eq(const uint8_t *a, const uint8_t *b, size_t n) {
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    uint8_t diff = 0;
+    for (size_t i = 0; i < n; i++) {
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+void ctap2_secure_zero(void *p, size_t n) {
+    if (p == NULL) {
+        return;
+    }
+    /* volatile 让编译器不能把这段循环判定为死存储而删掉；末尾的编译屏障
+       阻止它把后续读操作重排到清零之前。 */
+    volatile uint8_t *v = (volatile uint8_t *)p;
+    while (n-- > 0) {
+        *v++ = 0;
+    }
+    __asm__ __volatile__("" : : "r"(p) : "memory");
 }

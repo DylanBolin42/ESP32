@@ -89,6 +89,7 @@ esp_err_t ui_service_show_toast(const char *title, const char *message,
 typedef enum {
     UI_SECURITY_OP_MAKE_CREDENTIAL = 0,  /**< 注册新凭据 */
     UI_SECURITY_OP_GET_ASSERTION,        /**< 登录签名 */
+    UI_SECURITY_OP_RESET,                /**< 清除本机全部常驻凭据 */
 } ui_security_op_t;
 
 /**

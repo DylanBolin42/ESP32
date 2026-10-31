@@ -35,3 +35,18 @@ echo "=== 编译并运行 rpId 字符集与显示净化用例（spec 8.2 A）===
     "$HERE/text_safety_test.c" \
     "$CTAP2_DIR/ctap2_text.c"
 "$HERE/text_safety_test"
+
+# 常驻凭据记录格式 + getNextAssertion 状态机。
+# 只编译纯逻辑文件：ctap2_resident_codec.c 与 ctap2_ga_pending.c 不依赖 IDF
+# 也不依赖 mbedtls，所以容器/CI 里没有交叉工具链也能跑。用到主密钥的
+# ctap2_resident.c 不在其中——宿主机上的 mbedtls 4.x 已移除 gcm.h 等旧接口。
+echo "=== 编译并运行常驻凭据记录格式与 getNextAssertion 用例 ==="
+"$CC" -std=c11 -Wall -Wextra -Werror -O1 -g \
+    -I "$CTAP2_DIR/include" \
+    -I "$CTAP2_DIR/priv_include" \
+    -o "$HERE/resident_test" \
+    "$HERE/resident_test.c" \
+    "$CTAP2_DIR/ctap2_resident_codec.c" \
+    "$CTAP2_DIR/ctap2_ga_pending.c"
+"$HERE/resident_test"
+"$PYTHON" "$HERE/resident_reference.py" "$HERE/resident_test"
