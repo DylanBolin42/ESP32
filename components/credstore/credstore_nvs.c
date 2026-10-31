@@ -229,31 +229,30 @@ esp_err_t credstore_remove(uint16_t slot) {
 }
 
 esp_err_t credstore_erase_all(void) {
+    /* 整分区擦除，而不是逐键 nvs_erase_key。两个理由，都不是风格问题：
+       1) reset 必须**全有或全无**。逐键擦除中途失败时，已经擦掉的键留在
+          NVS 的页缓存里，会被**下一次普通的 nvs_commit 顺带提交**——结果是
+          一部分凭据在设备上静默消失、平台却仍持有它们的句柄；用户下次登录
+          得到 NO_CREDENTIALS，只能重新注册，现场没有任何线索。
+       2) 存储没能挂载时（分区需要重建 / 命名空间打不开），逐键路径压根走
+          不到，而那正是 reset 唯一能救回来的场景。
+       本分区只存常驻凭据（命名空间 "cred"），整块擦除不会波及别的东西。
+       代价是擦 512 KiB 需要一点时间，但这是用户显式确认过的动作。 */
+
     if (s_ready) {
-        for (uint16_t slot = 0; slot < CREDSTORE_MAX_SLOTS; slot++) {
-            char key[4];
-            slot_key(slot, key);
+        /* 句柄与分区都必须先释放：擦完再 init 时，留着旧页表的实例会让
+           NVS 对着一片刚被抹掉的区域继续读写。 */
+        nvs_close(s_handle);
+        s_ready = false;
 
-            const esp_err_t err = nvs_erase_key(s_handle, key);
-            if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
-                ESP_LOGE(TAG, "清除槽位 %u 失败: %s", (unsigned)slot, esp_err_to_name(err));
-                return err;
-            }
+        const esp_err_t derr = nvs_flash_deinit_partition(CREDSTORE_PARTITION);
+        if (derr != ESP_OK) {
+            ESP_LOGE(TAG, "释放常驻凭据分区失败: %s", esp_err_to_name(derr));
+            return derr;
         }
-
-        esp_err_t err = nvs_commit(s_handle);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "提交清除结果失败: %s", esp_err_to_name(err));
-            return err;
-        }
-
-        ESP_LOGW(TAG, "已清除全部常驻凭据");
-        return ESP_OK;
     }
 
-    /* 存储没能挂载：这是唯一允许整分区擦除的路径，而且必须由用户在主机上
-       显式发起 authenticatorReset 才会走到。 */
-    ESP_LOGW(TAG, "存储未挂载，尝试擦除整个 %s 分区并重建", CREDSTORE_PARTITION);
+    ESP_LOGW(TAG, "擦除整个 %s 分区并重建（原内容全部丢失）", CREDSTORE_PARTITION);
 
     esp_err_t err = nvs_flash_erase_partition(CREDSTORE_PARTITION);
     if (err != ESP_OK) {
@@ -275,6 +274,6 @@ esp_err_t credstore_erase_all(void) {
     }
 
     s_ready = true;
-    ESP_LOGW(TAG, "已重建常驻凭据分区（原内容全部丢失）");
+    ESP_LOGW(TAG, "常驻凭据分区已重建，槽位全部空闲");
     return ESP_OK;
 }

@@ -84,7 +84,9 @@ Most "add a thing" tasks touch a specific list in addition to the new file:
 CTAP2 gaps that are deliberate, not oversights:
 
 - `clientPin (0x06)` is unimplemented, so `GetInfo` reports `clientPin:false` and no `pinUvAuthProtocols`. Do **not** declare `uv:true` / `FIDO_2_1` ahead of implementing them — platforms trust the declaration and then fail on the commands it implies.
-- If `credstore_init()` fails, the assembly point simply **does not inject** the store: `GetInfo` then reports `rk:false` and `rk=true` registration is refused. The device degrades to a stateless second-factor authenticator rather than running on a half-broken store. Never make it auto-erase the partition instead.
+- The store is **always injected**; whether it can be used is answered live by the optional `is_usable` hook (backed by `credstore_is_ready()`). When it reports false, `GetInfo` reports `rk:false` and `rk=true` registration is refused, so a device with a broken partition degrades to a stateless second-factor authenticator instead of running on a half-broken store. Never make init auto-erase the partition instead.
+- That split exists so `authenticatorReset` can still reach `erase_all` while the store is unusable — those records are unreadable but still present, and reset is the only way to clear them. Reset deliberately does **not** consult `is_usable`; gating it there produces a reset that answers OK while erasing nothing.
+- `credstore_erase_all()` erases and rebuilds the **whole partition** (never key-by-key): a partially failed key-by-key erase leaves deletions in the NVS page cache that the next ordinary commit would flush, silently desynchronising device and platform.
 - Resident credentials die with the `fidocreds` partition. Stateless ones do not. `authenticatorReset` clears only the former (plus PIN state once PR2 lands) and never touches eFuse/MKEK.
 
 Other stubs that still return success while doing nothing visible:

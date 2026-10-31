@@ -315,6 +315,25 @@ static ctap2_store_status_t glue_store_erase_all(void *ctx) {
     return glue_map_store_err(credstore_erase_all());
 }
 
+/**
+ * @brief 常驻凭据存储当前是否真的能用
+ *
+ * @details
+ * 传入参数：
+ *   - ctx: [in] 未使用
+ * 做哪些处理：返回 credstore 自己维护的就绪标志。
+ * 返回哪些值：
+ *   - true:  可以读写常驻凭据
+ *   - false: 分区没挂上（需要重建 / 分区表缺项 / 初始化失败）
+ * @note 这个回调是"能读能写吗"，不是"要不要接上"。后端始终接上（见下方
+ *       ctap2_glue_init），好让 authenticatorReset 在存储坏掉时仍能擦掉
+ *       那批读不出来的记录。
+ */
+static bool glue_store_is_usable(void *ctx) {
+    (void)ctx;
+    return credstore_is_ready();
+}
+
 /** 常驻凭据后端。credstore 是全局单例（只有一个分区），故 ctx 用不上。 */
 static const ctap2_cred_store_t s_store_adapter = {
     .alloc_slot = glue_store_alloc_slot,
@@ -322,6 +341,7 @@ static const ctap2_cred_store_t s_store_adapter = {
     .get        = glue_store_get,
     .remove     = glue_store_remove,
     .erase_all  = glue_store_erase_all,
+    .is_usable  = glue_store_is_usable,
     .ctx        = NULL,
 };
 
@@ -379,15 +399,20 @@ esp_err_t ctap2_glue_init(void) {
     ctap2_set_user_presence_handler(glue_user_presence);
     ctap2_set_master_key_loader(glue_mkek_load);
 
-    /* 常驻凭据存储：挂载成功才注入。失败时**什么都不做**，设备如实退回
-       "无状态认证器"——GetInfo 报 rk=false，rk=true 的注册请求被拒。
-       这才是正确的降级：不注入比注入一个半坏的存储安全得多。 */
-    if (credstore_init() == ESP_OK) {
-        ctap2_set_credential_store(&s_store_adapter);
+    /* 常驻凭据存储：**无论挂载成败都接上**。可不可用由后端自己回答
+       （glue_store_is_usable），协议层据此报 rk=false、拒绝 rk=true 的注册。
+       这样做而不是"挂载失败就不注入"，是为了让 authenticatorReset 在存储
+       坏掉时仍能到达它：那批记录读不出来，但还躺在分区里，而 reset 是唯一
+       能清掉它们的手段。 */
+    const esp_err_t store_err = credstore_init();
+    ctap2_set_credential_store(&s_store_adapter);
+
+    if (store_err == ESP_OK) {
         ESP_LOGI(TAG, "常驻凭据存储已接入（支持可发现凭据 / passkey）");
     } else {
-        ESP_LOGW(TAG, "常驻凭据存储不可用：GetInfo 将报 rk=false，注册不会写设备；"
-                      "无状态凭据不受影响");
+        ESP_LOGW(TAG, "常驻凭据存储不可用(%s)：GetInfo 将报 rk=false，注册不会写设备；"
+                      "无状态凭据不受影响，authenticatorReset 仍可清除残留记录",
+                 esp_err_to_name(store_err));
     }
 
     /* 启动时试派生一次并打印结论：让"设备没预置好"在第一条日志里就看得见，

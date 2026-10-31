@@ -44,6 +44,34 @@ static ctap2_mkek_load_fn     s_mkek_load_fn;
 static ctap2_cred_store_t s_cred_store;
 static bool               s_has_cred_store;
 
+/**
+ * @brief 存储后端当前是否真的能用
+ *
+ * @details
+ * 传入参数：无
+ * 做哪些处理：
+ *   - 从未注入 → 不可用；
+ *   - 后端提供了 `is_usable` 且它返回 false → 不可用（例如分区挂载失败、
+ *     需要重建）；
+ *   - 其余 → 可用。
+ * 返回哪些值：
+ *   - true:  可以读写常驻凭据
+ *   - false: 必须按"没有存储"处理（GetInfo 报 rk=false、拒绝 rk=true）
+ *
+ * @note 这个判断**不**用于 authenticatorReset。reset 恰恰要能在存储坏掉的
+ *       时候工作——那是它唯一的用途。用可用性去挡 reset，会得到一个"回 OK
+ *       却什么都没擦"的 reset，比直接报错还糟。
+ */
+static bool store_usable(void) {
+    if (!s_has_cred_store) {
+        return false;
+    }
+    if (s_cred_store.is_usable != NULL && !s_cred_store.is_usable(s_cred_store.ctx)) {
+        return false;
+    }
+    return true;
+}
+
 void ctap2_set_user_presence_handler(ctap2_user_presence_fn fn) {
     s_up_fn = fn;
 }
@@ -166,7 +194,7 @@ static uint8_t ctap2_cmd_get_info(uint8_t *resp, size_t cap, size_t *out_len) {
     /* 规范序要求键递增：rk(0x72,0x6b) < up(0x75,0x70)。
        rk 如实反映能力：没有存储后端就必须报 false，否则平台会发起一份
        设备根本存不下的可发现凭据注册，最后以 KEY_STORE_FULL 收场。 */
-    cbor_enc_tstr(&e, "rk"); cbor_enc_bool(&e, s_has_cred_store);
+    cbor_enc_tstr(&e, "rk"); cbor_enc_bool(&e, store_usable());
     cbor_enc_tstr(&e, "up"); cbor_enc_bool(&e, true);
     cbor_enc_map_end(&e);
 
@@ -560,7 +588,7 @@ static uint8_t mc_check_exclude(const uint8_t *body, size_t body_len,
                         }
                     }
                     ctap2_secure_zero(priv, sizeof(priv));
-                } else if (kind == CTAP2_CRED_KIND_RESIDENT && s_has_cred_store) {
+                } else if (kind == CTAP2_CRED_KIND_RESIDENT && store_usable()) {
                     uint16_t slot = 0;
                     if (ctap2_resident_id_slot(cid, &slot)) {
                         ctap2_store_record_t  rec;
@@ -745,7 +773,7 @@ static uint8_t ctap2_cmd_make_credential(const uint8_t *body, size_t body_len,
        凭据之前**完全相同**的行为（UNSUPPORTED_OPTION），而不是"收下请求、
        回一个成功、却没有真的存下任何东西"——后者会让平台保存一个设备上
        并不存在的凭据，直到下次登录才暴露。 */
-    if (p.rk_requested && !s_has_cred_store) {
+    if (p.rk_requested && !store_usable()) {
         ESP_LOGW(TAG, "平台请求常驻凭据(rk)，但本构建未注入凭据存储，拒绝");
         return CTAP2_ERR_UNSUPPORTED_OPTION;
     }
@@ -795,11 +823,21 @@ static uint8_t ctap2_cmd_make_credential(const uint8_t *body, size_t body_len,
        不会有第二个请求插进来。 */
     uint16_t rk_slot = 0;
     if (p.rk_requested) {
-        if (s_cred_store.alloc_slot(s_cred_store.ctx, &rk_slot) != CTAP2_STORE_OK) {
+        const ctap2_store_status_t slot_st =
+            s_cred_store.alloc_slot(s_cred_store.ctx, &rk_slot);
+        if (slot_st == CTAP2_STORE_FULL) {
             ESP_LOGW(TAG, "常驻凭据存储已满（上限 %u 条），拒绝签发",
                      (unsigned)CTAP2_STORE_MAX_SLOTS);
             ctap2_secure_zero(mkek, sizeof(mkek));
             return CTAP2_ERR_KEY_STORE_FULL;
+        }
+        if (slot_st != CTAP2_STORE_OK) {
+            /* 读写失败不能伪装成"满了"：那会把排障引向"去删几条 passkey"，
+               而真实原因是存储 IO。同一个底层故障在 put 路径上回的是
+               PROCESSING，两条路径必须给出同一个结论。 */
+            ESP_LOGE(TAG, "查询常驻凭据槽位失败（状态 %d），拒绝签发", (int)slot_st);
+            ctap2_secure_zero(mkek, sizeof(mkek));
+            return CTAP2_ERR_PROCESSING;
         }
     }
 
@@ -1387,7 +1425,7 @@ static uint8_t ga_select_credential(const uint8_t *body, size_t body_len,
                         ESP_LOGW(TAG, "allowList 中有本设备签发但属于其它 rp 的凭据，跳过");
                     }
                     ctap2_secure_zero(priv, sizeof(priv));
-                } else if (kind == CTAP2_CRED_KIND_RESIDENT && s_has_cred_store) {
+                } else if (kind == CTAP2_CRED_KIND_RESIDENT && store_usable()) {
                     uint16_t slot = 0;
                     if (!ctap2_resident_id_slot(cid, &slot)) {
                         continue;
@@ -1472,7 +1510,7 @@ static uint8_t ga_scan_resident(
         uint8_t *count) {
     *count = 0;
 
-    if (!s_has_cred_store) {
+    if (!store_usable()) {
         return CTAP2_ERR_NO_CREDENTIALS;
     }
 
@@ -1779,7 +1817,7 @@ static uint8_t ctap2_cmd_get_next_assertion(uint8_t *resp, size_t cap,
         return CTAP2_ERR_NOT_ALLOWED;
     }
 
-    if (!s_has_cred_store) {
+    if (!store_usable()) {
         ctap2_ga_pending_clear();
         return CTAP2_ERR_NOT_ALLOWED;
     }
@@ -1892,6 +1930,11 @@ static uint8_t ctap2_cmd_reset(uint8_t *resp, size_t cap, size_t *out_len) {
 
     ctap2_ga_pending_clear();
 
+    /* 这里**刻意不判 store_usable()**：存储挂载失败时，设备上很可能仍躺着
+       一批读不出来的常驻凭据，而 reset 正是唯一的清除手段。用可用性去挡
+       它，会让平台收到"reset 成功"、删掉自己那一侧的句柄，设备上的记录
+       却完好无损地留到下次启动——那些账号从此既用不了也删不掉。
+       没有注入任何后端时才是真的无事可做（那种构建里也不可能存在常驻凭据）。 */
     if (s_has_cred_store &&
         s_cred_store.erase_all(s_cred_store.ctx) != CTAP2_STORE_OK) {
         ESP_LOGE(TAG, "清除常驻凭据失败");
