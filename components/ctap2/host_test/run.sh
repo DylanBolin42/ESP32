@@ -27,3 +27,11 @@ echo "=== 编译 cbor_min 与测试工具（宿主 $($CC --version | head -1)）
 
 echo "=== 与 cbor2 对拍 ==="
 "$PYTHON" "$HERE/cbor_reference.py" "$HERE/cbor_host_test"
+
+echo "=== 编译并运行 rpId 字符集与显示净化用例（spec 8.2 A）==="
+"$CC" -std=c11 -Wall -Wextra -O1 -g \
+    -I "$CTAP2_DIR/include" \
+    -o "$HERE/text_safety_test" \
+    "$HERE/text_safety_test.c" \
+    "$CTAP2_DIR/ctap2_text.c"
+"$HERE/text_safety_test"

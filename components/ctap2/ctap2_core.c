@@ -6,6 +6,7 @@
 #include "ctap2/ctap2.h"
 #include "ctap2/ctap2_env.h"
 #include "ctap2/cbor_min.h"
+#include "ctap2/ctap2_text.h"
 
 #include "ctap2_credential.h"   /* 私有头：无状态凭据 ID */
 
@@ -636,6 +637,15 @@ static uint8_t ctap2_cmd_make_credential(const uint8_t *body, size_t body_len,
         ESP_LOGW(TAG, "rp.id 长度非法: %zu", p.rp_id_len);
         return CTAP1_ERR_INVALID_PARAMETER;
     }
+    /* 设计文档 7.3 第一道防线：rpId 只允许 LDH 字符集，集合外字节直接拒绝。
+       这条是**超出 CTAP2 规范**的主动约束——规范不要求认证器校验域名合法性。
+       拒绝的理由是：rpId 会被摆到屏幕上让用户做安全判断，若它含有 `\x00`、
+       bidi 控制符或非 ASCII 同形字，显示出来的串与实际参与签名的串就不一致，
+       「你看到的 = 你签的」随之归零。放宽本策略只需改这一处（连同 getAssertion 的对应处）。 */
+    if (!ctap2_rp_id_is_ldh(p.rp_id, p.rp_id_len)) {
+        ESP_LOGW(TAG, "rp.id 含非 LDH 字符，拒绝（长度 %zu）", p.rp_id_len);
+        return CTAP2_ERR_INVALID_CBOR;
+    }
     if (p.user_id_len == 0 || p.user_id_len > MC_USER_ID_MAX) {
         ESP_LOGW(TAG, "user.id 长度非法: %zu", p.user_id_len);
         return CTAP1_ERR_INVALID_PARAMETER;
@@ -1115,6 +1125,11 @@ static uint8_t ctap2_cmd_get_assertion(const uint8_t *body, size_t body_len,
     if (p.rp_id_len == 0 || p.rp_id_len > GA_RP_ID_MAX) {
         ESP_LOGW(TAG, "rpId 长度非法: %zu", p.rp_id_len);
         return CTAP1_ERR_INVALID_PARAMETER;
+    }
+    /* 与 makeCredential 同一条策略（见该处注释）：非 LDH 字节直接拒绝。 */
+    if (!ctap2_rp_id_is_ldh(p.rp_id, p.rp_id_len)) {
+        ESP_LOGW(TAG, "rpId 含非 LDH 字符，拒绝（长度 %zu）", p.rp_id_len);
+        return CTAP2_ERR_INVALID_CBOR;
     }
 
     /* ---- 2. PIN 与选项 ---- */
