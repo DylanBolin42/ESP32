@@ -43,7 +43,7 @@ extern "C" void app_main(void) {
     ctap2_logbuf_install();
 #endif
 
-    ESP_LOGI(TAG, "========== ESP32-S3 Desktop Terminal Booting ==========");
+    ESP_LOGI(TAG, "========== ESP32-S3 桌面终端启动中 ==========");
 
     /* PSRAM 初始化发生在 app_main 之前，日志缓冲抓不到它，所以在这里报告结果。
        为 0 说明 PSRAM 没起来（模式配错时通常根本走不到这里，而是启动循环）。 */
@@ -51,20 +51,22 @@ extern "C" void app_main(void) {
              (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
-    if (board_init()        != ESP_OK) { ESP_LOGE(TAG, "BSP init failed!");       return; }
-    if (event_bus_init()    != ESP_OK) { ESP_LOGE(TAG, "EventBus init failed!");  return; }
-    if (hal_init_all()      != ESP_OK) { ESP_LOGE(TAG, "HAL init failed!");       return; }
-    if (services_init_all() != ESP_OK) { ESP_LOGE(TAG, "Services init failed!");  return; }
+    if (board_init()        != ESP_OK) { ESP_LOGE(TAG, "BSP 初始化失败！");       return; }
+    if (event_bus_init()    != ESP_OK) { ESP_LOGE(TAG, "事件总线初始化失败！");  return; }
+    if (hal_init_all()      != ESP_OK) { ESP_LOGE(TAG, "HAL 初始化失败！");       return; }
+    if (services_init_all() != ESP_OK) { ESP_LOGE(TAG, "服务层初始化失败！");  return; }
 
-    // 注册板载三款应用 (ClockApp, AIClientApp, LinuxMonitorApp)
+    // 注册板载三款应用。注意三者目前都是桩：不绘制任何界面，
+    // 也不会被 switchToApp() 切到前台（详见 components/apps/）。
     apps_register_all();
 
     // 发布系统启动完成事件
     event_bus_publish(EVENT_SYS_BOOT_COMPLETE, 0x0001, NULL, 0);
 
-    // 发布系统欢迎通知
+    // 文案必须与实际能力一致：本机是 FIDO2/passkey 认证器，
+    // 不提供 AI 客户端与 Linux 监控功能，不要在开机提示里声称有。
     notification_service_post("System Ready",
-                               "ESP32-S3 Terminal Phase 6 Framework Ready (Clock/AI/Monitor)",
+                               "ESP32-S3 Passkey — FIDO2 authenticator ready",
                                NOTIF_PRIO_HIGH);
 
     // 把 CTAP2 接到本板环境：注入 BOOT 键到场确认，主密钥由 eFuse 派生
@@ -108,7 +110,7 @@ extern "C" void app_main(void) {
     ctap2_serial_debug_start();
 #endif
 
-    ESP_LOGI(TAG, "========== System Boot Complete. Entering Main Loop ==========");
+    ESP_LOGI(TAG, "========== 系统启动完成，进入主循环 ==========");
 
     // 主循环：驱动 UIService 图形渲染与 App 调度
     while (1) {

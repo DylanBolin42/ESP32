@@ -22,7 +22,7 @@ static std::mutex s_bus_mutex;
 esp_err_t event_bus_init(void) {
     std::lock_guard<std::mutex> lock(s_bus_mutex);
     s_subscribers.clear();
-    ESP_LOGI(TAG, "Event Bus initialized (Thread-safe Pub/Sub ready)");
+    ESP_LOGI(TAG, "事件总线初始化完成（线程安全的发布/订阅已就绪）");
     return ESP_OK;
 }
 
@@ -47,7 +47,7 @@ esp_err_t event_bus_publish(uint32_t event_id, uint32_t sender_id, const void *d
         }
     }
 
-    ESP_LOGD(TAG, "Publishing Event ID 0x%04" PRIx32 " (Sender: 0x%" PRIx32 ") to %zu subscribers",
+    ESP_LOGD(TAG, "正在发布事件 ID 0x%04" PRIx32 "（发送者: 0x%" PRIx32 "），订阅者 %zu 个",
              event_id, sender_id, matched_targets.size());
 
     // 依次触发订阅回调
@@ -66,13 +66,13 @@ esp_err_t event_bus_subscribe(uint32_t event_id, event_callback_t cb, void *user
     std::lock_guard<std::mutex> lock(s_bus_mutex);
     for (const auto &node : s_subscribers) {
         if (node.event_id == event_id && node.cb == cb && node.user_ctx == user_ctx) {
-            ESP_LOGW(TAG, "Event ID 0x%04" PRIx32 " already subscribed by this callback", event_id);
+            ESP_LOGW(TAG, "事件 ID 0x%04" PRIx32 " 已被同一回调订阅", event_id);
             return ESP_OK;
         }
     }
 
     s_subscribers.push_back({event_id, cb, user_ctx});
-    ESP_LOGI(TAG, "Subscribed to Event ID 0x%04" PRIx32 " (Total Subscribers: %zu)", event_id, s_subscribers.size());
+    ESP_LOGI(TAG, "已订阅事件 ID 0x%04" PRIx32 "（订阅者总数: %zu）", event_id, s_subscribers.size());
     return ESP_OK;
 }
 
@@ -83,7 +83,7 @@ esp_err_t event_bus_unsubscribe(uint32_t event_id, event_callback_t cb) {
     for (auto it = s_subscribers.begin(); it != s_subscribers.end(); ++it) {
         if (it->event_id == event_id && it->cb == cb) {
             s_subscribers.erase(it);
-            ESP_LOGI(TAG, "Unsubscribed Event ID 0x%04" PRIx32, event_id);
+            ESP_LOGI(TAG, "已取消订阅事件 ID 0x%04" PRIx32, event_id);
             return ESP_OK;
         }
     }

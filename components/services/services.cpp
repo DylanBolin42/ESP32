@@ -29,19 +29,19 @@ static const char *TAG = "SERVICES";
 static void ui_on_notification_event(const event_message_t *event_msg, void *user_ctx) {
     if (!event_msg->data || event_msg->data_len < sizeof(notification_payload_t)) return;
     const notification_payload_t *notif = (const notification_payload_t *)event_msg->data;
-    ESP_LOGI(TAG, "[UIService] EVENT_NOTIFICATION_POSTED → Toast: [%s] %s", notif->title, notif->body);
+    ESP_LOGI(TAG, "[UIService] 收到通知事件 → Toast: [%s] %s", notif->title, notif->body);
     ui_service_show_toast(notif->title, notif->body, 3000, UI_TOAST_POS_TOP);
 }
 
 /* ---- 对外接口实现 ---- */
 
 esp_err_t ui_service_init(void) {
-    ESP_LOGI(TAG, "[UIService] Initializing LVGL UI Framework...");
+    ESP_LOGI(TAG, "[UIService] 正在初始化 LVGL 界面框架...");
 
     // 初始化 LVGL 适配器（分配缓冲区并绑定 display_hal_flush 刷屏回调）
     esp_err_t ret = lvgl_adapter_init();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "[UIService] LVGL adapter init failed: %d", ret);
+        ESP_LOGE(TAG, "[UIService] LVGL 适配器初始化失败: %s", esp_err_to_name(ret));
         return ret;
     }
 
@@ -52,7 +52,7 @@ esp_err_t ui_service_init(void) {
     // 通过 EventBus 订阅全局通知发布事件
     event_bus_subscribe(EVENT_NOTIFICATION_POSTED, ui_on_notification_event, NULL);
 
-    ESP_LOGI(TAG, "[UIService] LVGL UI Framework ready, subscriptions registered");
+    ESP_LOGI(TAG, "[UIService] LVGL 界面框架就绪，事件订阅已注册");
     return ESP_OK;
 }
 
@@ -66,19 +66,19 @@ esp_err_t ui_service_show_toast(const char *title, const char *message,
                                  uint32_t duration_ms, ui_toast_position_t pos) {
     if (!title || !message) return ESP_ERR_INVALID_ARG;
     const char *pos_str = (pos == UI_TOAST_POS_TOP) ? "TOP" : "BOTTOM";
-    ESP_LOGI(TAG, "[UIService] TOAST [%s] (%s, %ldms): %s", title, pos_str, (long)duration_ms, message);
+    ESP_LOGI(TAG, "[UIService] 弹出 Toast [%s]（%s，%ld 毫秒）: %s", title, pos_str, (long)duration_ms, message);
     return ESP_OK;
 }
 
 ui_canvas_handle_t ui_service_create_app_canvas(const char *app_name) {
     if (!app_name) return NULL;
-    ESP_LOGI(TAG, "[UIService] Creating canvas for App: %s", app_name);
+    ESP_LOGI(TAG, "[UIService] 正在为 App 创建画布: %s", app_name);
     return (ui_canvas_handle_t)(void *)app_name;
 }
 
 esp_err_t ui_service_destroy_app_canvas(ui_canvas_handle_t canvas) {
     if (!canvas) return ESP_ERR_INVALID_ARG;
-    ESP_LOGI(TAG, "[UIService] Destroying app canvas");
+    ESP_LOGI(TAG, "[UIService] 正在销毁 App 画布");
     return ESP_OK;
 }
 
@@ -87,7 +87,7 @@ esp_err_t ui_service_destroy_app_canvas(ui_canvas_handle_t canvas) {
 /* ========================================================================= */
 
 esp_err_t notification_service_init(void) {
-    ESP_LOGI(TAG, "[NotificationService] Initialized");
+    ESP_LOGI(TAG, "[NotificationService] 已初始化");
     return ESP_OK;
 }
 
@@ -102,7 +102,7 @@ esp_err_t notification_service_post(const char *title, const char *body,
     payload.body[sizeof(payload.body) - 1] = '\0';
     payload.prio = prio;
 
-    ESP_LOGI(TAG, "[NotificationService] Broadcasting notification: '%s'", title);
+    ESP_LOGI(TAG, "[NotificationService] 正在广播通知: '%s'", title);
     return event_bus_publish(EVENT_NOTIFICATION_POSTED, 0x6001, &payload, sizeof(payload));
 }
 
@@ -111,7 +111,7 @@ esp_err_t notification_service_post(const char *title, const char *body,
 /* ========================================================================= */
 
 esp_err_t battery_service_init(void) {
-    ESP_LOGI(TAG, "[BatteryService] Initialized");
+    ESP_LOGI(TAG, "[BatteryService] 已初始化");
     return ESP_OK;
 }
 
@@ -127,7 +127,7 @@ esp_err_t battery_service_get_info(uint8_t *percent, bool *is_charging) {
 /* ========================================================================= */
 
 esp_err_t rtc_service_init(void) {
-    ESP_LOGI(TAG, "[RTCService] Initialized");
+    ESP_LOGI(TAG, "[RTCService] 已初始化");
     return ESP_OK;
 }
 
@@ -140,13 +140,13 @@ esp_err_t rtc_service_get_datetime(rtc_time_t *datetime) {
 /* ========================================================================= */
 
 esp_err_t services_init_all(void) {
-    ESP_LOGI(TAG, "========== Initializing All System Services ==========");
+    ESP_LOGI(TAG, "========== 正在初始化全部系统服务 ==========");
 
-    if (ui_service_init()          != ESP_OK) { ESP_LOGE(TAG, "UIService init failed");       return ESP_FAIL; }
-    if (notification_service_init() != ESP_OK) { ESP_LOGE(TAG, "NotifService init failed");  return ESP_FAIL; }
-    if (battery_service_init()     != ESP_OK) { ESP_LOGE(TAG, "BatteryService init failed");  return ESP_FAIL; }
-    if (rtc_service_init()         != ESP_OK) { ESP_LOGE(TAG, "RTCService init failed");      return ESP_FAIL; }
+    if (ui_service_init()          != ESP_OK) { ESP_LOGE(TAG, "UIService 初始化失败");       return ESP_FAIL; }
+    if (notification_service_init() != ESP_OK) { ESP_LOGE(TAG, "NotificationService 初始化失败");  return ESP_FAIL; }
+    if (battery_service_init()     != ESP_OK) { ESP_LOGE(TAG, "BatteryService 初始化失败");  return ESP_FAIL; }
+    if (rtc_service_init()         != ESP_OK) { ESP_LOGE(TAG, "RTCService 初始化失败");      return ESP_FAIL; }
 
-    ESP_LOGI(TAG, "All system services initialized successfully");
+    ESP_LOGI(TAG, "全部系统服务初始化完成");
     return ESP_OK;
 }

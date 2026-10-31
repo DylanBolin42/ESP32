@@ -11,7 +11,7 @@
 static const char *TAG = "BUTTON_HAL";
 
 esp_err_t button_hal_init(void) {
-    ESP_LOGI(TAG, "Initializing Button HAL on BOOT Pin (GPIO %d)...", BOARD_BOOT_BTN_PIN);
+    ESP_LOGI(TAG, "正在初始化按键 HAL，BOOT 键位于 GPIO %d...", BOARD_BOOT_BTN_PIN);
     gpio_config_t io_conf = {};
     io_conf.intr_type = GPIO_INTR_DISABLE;
     io_conf.mode = GPIO_MODE_INPUT;
