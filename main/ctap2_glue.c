@@ -26,6 +26,7 @@
 
 #include "ctap2/ctap2.h"
 #include "ctap2/ctap2_env.h"
+#include "ctap2/ctap2_text.h"
 #include "ctap2/ctaphid.h"
 
 #include "hal_layer/button_hal.h"
@@ -59,45 +60,6 @@ _Static_assert(MKEK_LEN == CTAP2_MASTER_KEY_LEN,
  *
  * @details
  * 传入参数：
- *   - timeout_ms: [in] 等待用户按下的最长时间
- * 做哪些处理：
- *   1. 以 UP_POLL_MS 为间隔轮询按键，直到超时或检测到按下
- *   2. 检测到按下后继续轮询，直到松开（记为确认）或按住超过 UP_DENY_HOLD_MS（记为拒绝）
- * 返回哪些值：
- *   - CTAP2_UP_CONFIRMED: 短按
- *   - CTAP2_UP_DENIED: 长按
- *   - CTAP2_UP_TIMEOUT: 超时未按下
- */
-/**
- * @brief 把 CBOR 来的原始字节净化成可显示的 ASCII
- *
- * @details
- * 传入参数：
- *   - src / len: [in] 原始字节（不保证 NUL 结尾，也不保证合法 UTF-8）
- *   - dst / cap: [out] 输出缓冲及容量
- *   - truncated: [out] 是否因容量不足被截断
- * 做哪些处理：不可打印字符替换为 '?'，末尾补 NUL。
- *            截断必须可见——界面会据此加 "..."，不能让用户以为看到的是全名。
- * 返回哪些值：无
- */
-static void sanitize_to_ascii(const uint8_t *src, size_t len, char *dst, size_t cap,
-                              bool *truncated) {
-    size_t n = 0;
-    if (src != NULL) {
-        for (size_t i = 0; i < len && n + 1 < cap; i++) {
-            const uint8_t c = src[i];
-            dst[n++] = (c >= 0x20 && c <= 0x7E) ? (char)c : '?';
-        }
-    }
-    dst[n] = '\0';
-    *truncated = (len > n);
-}
-
-/**
- * @brief 用户到场确认回调的实现
- *
- * @details
- * 传入参数：
  *   - req: [in] 请求上下文（操作类型、rpId、用户名、超时）
  * 做哪些处理：
  *   1. 把请求净化后交给 UIService 显示确认弹窗（只置标志，不碰 lv_*）；
@@ -116,16 +78,19 @@ static ctap2_up_result_t glue_user_presence(const ctap2_up_request_t *req) {
     ui.op = (req->op == CTAP2_UP_OP_MAKE_CREDENTIAL)
                 ? UI_SECURITY_OP_MAKE_CREDENTIAL
                 : UI_SECURITY_OP_GET_ASSERTION;
-    sanitize_to_ascii(req->rp_id, req->rp_id_len, ui.rp_id, sizeof(ui.rp_id),
-                      &ui.rp_id_truncated);
-    bool user_truncated = false;
+    ctap2_display_sanitize(req->rp_id, req->rp_id_len, ui.rp_id, sizeof(ui.rp_id),
+                           &ui.rp_id_truncated);
     if (req->user_name != NULL && req->user_name_len > 0) {
-        sanitize_to_ascii(req->user_name, req->user_name_len, ui.user_name,
-                          sizeof(ui.user_name), &user_truncated);
+        /* 截断标志传 NULL 是有意的：用户名的字节上限是 64，而标签宽度
+           (BOARD_LCD_WIDTH-80 = 288px) 在 Montserrat 24 下大约只放得下 20 个字符，
+           LVGL 的 LV_LABEL_LONG_MODE_DOTS 一定先于字节上限触发，
+           屏幕上看到的就是带省略号的截断串。rpId 不同——它就是那个窄标签之外的
+           主角文本，所以它的截断要显式上报。 */
+        ctap2_display_sanitize(req->user_name, req->user_name_len, ui.user_name,
+                               sizeof(ui.user_name), NULL);
         ui.has_user_name = true;
     }
     ui.timeout_ms = timeout_ms;
-    (void)user_truncated;
 
     /* 显示失败不得让确认流程失效（spec 7.2）：弹窗起不来时 BOOT 键照常工作。 */
     if (ui_service_security_prompt_show(&ui) != ESP_OK) {
