@@ -8,8 +8,12 @@
  * 应用菜单里（菜单按注册表枚举），等于对用户撒谎。
  */
 
+#include <memory>
+
 #include "esp_log.h"
 #include "AppManager.h"
+#include "HomeApp.h"
+#include "MenuApp.h"
 
 static const char *TAG = "APPS_INIT";
 
@@ -30,10 +34,22 @@ static const char *TAG = "APPS_INIT";
 extern "C" esp_err_t apps_register_all(void) {
     auto &mgr = AppFramework::AppManager::getInstance();
 
-    /* 各 App 在此注册，例如：
-       mgr.registerApp(std::make_shared<Apps::HomeApp>()); */
+    /* 注册顺序即应用菜单的显示顺序：时钟主页必须排在第一位。
+       App 的名称是 AppManager 默认路由的约定（"home" / "menu"），
+       名称写错不会崩，但路由会找不到它。 */
+    esp_err_t err = mgr.registerApp(std::make_shared<Apps::HomeApp>());
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "注册 HomeApp 失败: %s", esp_err_to_name(err));
+        return err;
+    }
 
-    esp_err_t err = mgr.beginEventRouting();
+    err = mgr.registerApp(std::make_shared<Apps::MenuApp>());
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "注册 MenuApp 失败: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = mgr.beginEventRouting();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "全局事件路由启动失败: %s", esp_err_to_name(err));
         return err;

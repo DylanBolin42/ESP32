@@ -231,6 +231,14 @@ esp_err_t rtc_service_get_datetime(rtc_time_t *datetime) {
     return rtc_hal_get_time(datetime);
 }
 
+esp_err_t rtc_service_get_datetime_checked(rtc_time_t *datetime, bool *oscillator_stopped) {
+    return rtc_hal_get_time_checked(datetime, oscillator_stopped);
+}
+
+esp_err_t rtc_service_set_datetime(const rtc_time_t *datetime) {
+    return rtc_hal_set_time(datetime);
+}
+
 /* ========================================================================= */
 /*                      全系统 Service 统一初始化                            */
 /* ========================================================================= */
@@ -242,6 +250,12 @@ esp_err_t services_init_all(void) {
     if (notification_service_init() != ESP_OK) { ESP_LOGE(TAG, "NotificationService 初始化失败");  return ESP_FAIL; }
     if (battery_service_init()     != ESP_OK) { ESP_LOGE(TAG, "BatteryService 初始化失败");  return ESP_FAIL; }
     if (rtc_service_init()         != ESP_OK) { ESP_LOGE(TAG, "RTCService 初始化失败");      return ESP_FAIL; }
+
+    /* IMU 只服务尘埃动画的重力方向。设备可能没有 IMU（或芯片坏掉），
+       那时 App 退化为固定向下重力，其它功能不受影响，因此失败只告警。 */
+    if (imu_service_init() != ESP_OK) {
+        ESP_LOGW(TAG, "ImuService 初始化失败——重力方向将退化为固定向下");
+    }
 
     /* 设置持久化：失败只警告。NVS 里还有与凭据相关的状态，settings_service_init()
        明确拒绝擦除分区；存储坏掉时设备应降级继续工作，而不是整机起不来。 */
