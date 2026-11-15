@@ -38,6 +38,23 @@ esp_err_t touch_hal_init(void);
  */
 esp_err_t touch_hal_read(touch_point_t *point);
 
+/**
+ * @brief 返回最近一次成功读到的触摸状态（不访问 I2C）
+ *
+ * @details
+ * 传入参数：
+ *   - point: [out] 缓存的坐标与按压状态
+ * 做哪些处理：直接返回 touch_hal_read() 最近一次成功的读数。
+ *            触摸控制器每帧只应读一次：手势识别先调用 touch_hal_read()
+ *            刷新缓存，LVGL 的输入设备回调再调用本函数取同一份数据，
+ *            避免同一帧对 I2C 读两次。
+ * 返回哪些值：
+ *   - ESP_OK: 缓存有效，point 已填写
+ *   - ESP_ERR_INVALID_ARG: point 为空
+ *   - ESP_ERR_INVALID_STATE: 尚未成功读取过（缓存无效）
+ */
+esp_err_t touch_hal_last(touch_point_t *point);
+
 #ifdef __cplusplus
 }
 #endif

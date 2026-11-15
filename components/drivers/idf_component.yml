@@ -8,3 +8,13 @@ dependencies:
     version: "^2.1.0"
   espressif/esp_lcd_touch_ft5x06:
     version: "^1.1.1"
+  ## RTC / IMU 使用 Waveshare 官方组件：寄存器序列与量程换算已经随官方示例验证过，
+  ## 自己照数据手册重写一遍只会引入量程/ODR 编码错误。
+  waveshare/pcf85063a:
+    version: "^2.0.0"
+  waveshare/qmi8658:
+    version: "^2.0.0"
+  ## ES8311 走 esp_codec_dev 的统一 codec 抽象：音量、PA 使能、采样率重配
+  ## 都由它负责，不再手写寄存器序列。
+  espressif/esp_codec_dev:
+    version: "~1.5"

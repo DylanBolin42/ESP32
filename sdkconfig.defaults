@@ -72,3 +72,18 @@ CONFIG_COMPILER_OPTIMIZATION_PERF=y
 #
 # 界面文案统一英文，不启用 CJK 字体（内置 CJK 字体约 500 KB）。
 # 唯一非拉丁字形是拒绝状态的手势图标，见 services/ui_font_reject_64.c。
+
+# ---- FATFS 长文件名 ----
+#
+# SD 卡里的文件由用户从电脑拷入，文件名普遍超过 8.3 短名限制；关掉长文件名会让
+# 上层的文件扫描看不到大多数文件。ESP-IDF v5.5 里这项不是布尔开关，而是 choice
+# FATFS_LONG_FILENAMES（NONE / HEAP / STACK），实际生效的是所选分支的符号；
+# 不存在 CONFIG_FATFS_LONG_FILENAMES 这个 Kconfig 符号，写它只会被忽略。
+# 选 HEAP 而不是 STACK：255 字节的长名缓冲不占任务栈，避免压穿小栈任务。
+CONFIG_FATFS_LFN_HEAP=y
+# CONFIG_FATFS_LFN_NONE is not set
+# CONFIG_FATFS_LFN_STACK is not set
+
+# 最长文件名长度。255 是 FAT 规范上限，也是该选项的默认值与取值范围上限；
+# 显式写出是为了让“支持最长文件名”这件事在配置里可查，而不是依赖默认值。
+CONFIG_FATFS_MAX_LFN=255

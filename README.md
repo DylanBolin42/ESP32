@@ -24,15 +24,17 @@
 | **I2C 主总线** | I2C0 | `SDA: GPIO 15`, `SCL: GPIO 14` | 400 kHz，下列 I2C 器件共用 |
 | **AXP2101 PMIC** | I2C0 | 无 GPIO 中断线接入 | 地址 `0x34`，控制屏与触摸供电 |
 | **PCF85063 RTC** | I2C0 | — | 地址 `0x51`，BCD 实时时钟 |
-| **ES8311 Audio** | I2C0 + I2S0 | `MCLK: 16`, `BCLK: 9`, `LRCK: 45`, `DOUT: 10`, `DIN: 8`, `PA_EN: 46` | 地址 `0x18`，DAC/ADC 与功放开关 |
+| **ES8311 Audio** | I2C0 + I2S0 | `MCLK: 16`, `BCLK: 9`, `LRCK: 45`, `DOUT: 8`, `DIN: 10`, `PA_EN: 46` | 地址 `0x18`，DAC/ADC 与功放开关 |
 | **TCA9554 扩展器** | I2C0 | — | 地址 `0x20`，0/1/2 脚输出控制触摸与显示的供电/复位 |
 | **FT3168 触摸** | I2C0 + GPIO | `INT: GPIO 21` | 地址 `0x38`；**必须先由 TCA9554 上电**，否则整颗芯片在 I2C 上完全不应答 |
-| **QMI8658 IMU** | I2C0 | — | 地址 `0x6B` |
+| **QMI8658 IMU** | I2C0 | — | 地址 `0x6B`（备用 `0x6A`），六轴加速度/陀螺 |
+| **microSD** | SDMMC (1-bit) | `CMD: GPIO 1`, `CLK: GPIO 2`, `D0: GPIO 3` | 无卡检测脚、无 CS 线；挂载点 `/sdcard` |
 | **AMOLED 显示屏** | QSPI | `CS: 12`, `PCLK: 11`, `D0: 4`, `D1: 5`, `D2: 6`, `D3: 7` | 368x448，无独立 RST 引脚，初始化走软件复位 |
 | **板载 BOOT 按键** | GPIO | `BOOT: GPIO 0` | 低电平有效；用户到场确认的输入 |
 
 > **历史教训**：本表此前把 GPIO 9–12 同时定义为 QSPI 与 I2S（物理上不可能），
-> 还把面板 RST 写成 GPIO 21（与触摸中断冲突）。照资料抄表会一直点不亮屏，
+> 还把面板 RST 写成 GPIO 21（与触摸中断冲突）；I2S 的 DOUT/DIN 也曾写反
+> （10/8）。以上均已按官方 BSP 与实机核对修正。照资料抄表会一直点不亮屏或没声音，
 > 以实机点亮 + I2C 扫描为准。
 
 ---
@@ -44,9 +46,16 @@
 | 事件 ID 宏定义 | 十六进制值 | 事件类型描述 | 载荷结构 / 触发者 |
 | :--- | :--- | :--- | :--- |
 | `EVENT_SYS_BOOT_COMPLETE` | `0x0001` | 系统引导及全服务初始化完成 | 无载荷 (`main.cpp`) |
-| `EVENT_KEY_PRESSED` | `0x0010` | 物理按键 (BOOT / Power) 按下 | 无载荷。**保留定义，当前无发布者**：真实按键由 `main/ctap2_glue.c` 直接轮询 `button_hal_is_pressed()`，不走事件总线 |
+| `EVENT_KEY_PRESSED` | `0x0010` | 物理按键 (BOOT / Power) 按下 | 无载荷。**保留但未使用**：BOOT 键的 UI 语义由 `ButtonService` 以下面三个更精确的事件发布；CTAP2 的用户到场仍由 `main/ctap2_glue.c` 直接轮询 GPIO |
+| `EVENT_KEY_BOOT_DOWN` | `0x0011` | BOOT 去抖后的按下沿 | 无载荷 (`ButtonService`)。安全弹窗显示期间不发布 |
+| `EVENT_KEY_BOOT_UP` | `0x0012` | BOOT 去抖后的松开沿 | 无载荷 (`ButtonService`) |
+| `EVENT_KEY_BOOT_LONG` | `0x0013` | BOOT 长按满 800 ms | 无载荷 (`ButtonService`)，每次按压只发一次 |
 | `EVENT_BATTERY_UPDATE` | `0x0020` | PMIC 电池电量/状态更新 | `uint8_t percent` (`BatteryService`) |
 | `EVENT_RTC_TICK` | `0x0030` | RTC 硬件时间每秒/每分 Tick | `rtc_time_t` (`RTCService`) |
+| `EVENT_UI_SWIPE_DOWN` | `0x0040` | 从屏幕顶部下拉 | 无载荷 (`ui_input.c`)，用于打开控制中心 |
+| `EVENT_UI_SWIPE_UP` | `0x0041` | 从屏幕底部上滑 | 无载荷 (`ui_input.c`) |
+| `EVENT_SECURITY_PROMPT_SHOWN` | `0x0100` | 安全确认弹窗已在屏幕上 | 无载荷 (`ui_prompt.c`)，BOOT/手势据此让位给 CTAP2 |
+| `EVENT_SECURITY_PROMPT_HIDDEN` | `0x0101` | 安全确认弹窗已关闭 | 无载荷 (`ui_prompt.c`) |
 | `EVENT_NOTIFICATION_POSTED`| `0x0200` | 全局系统通知发布 | `notification_payload_t` (`NotificationService`) |
 | `EVENT_NETWORK_CONNECTED` | `0x0300` | 网络连接建立 | 无载荷 (`NetworkService`) |
 

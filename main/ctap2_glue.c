@@ -100,6 +100,26 @@ static ctap2_up_result_t glue_user_presence(const ctap2_up_request_t *req) {
     ctap2_up_result_t result = CTAP2_UP_TIMEOUT;
     uint32_t waited = 0;
 
+    /* 弹窗出现时 BOOT 可能已经被按着——例如用户正在别的 App 里暂停音乐、
+       开菜单，而主机恰好在这时发来认证请求。那次按压属于 UI，不能算确认。
+       先等它松开，并且这段时间计入总超时，避免"一直按着"把超时无限推后。
+
+       这不是防御性代码：没有它，用户暂停音乐的那一下就会静默确认一次登录。 */
+    while (waited < timeout_ms && button_hal_is_pressed(BUTTON_BOOT)) {
+        if (ctaphid_cancel_requested()) {
+            ESP_LOGI(TAG, "等待按键松开期间主机撤销了请求");
+            result = CTAP2_UP_CANCELLED;
+            goto done;
+        }
+        vTaskDelay(pdMS_TO_TICKS(UP_POLL_MS));
+        waited += UP_POLL_MS;
+    }
+    if (waited >= timeout_ms) {
+        ESP_LOGW(TAG, "用户到场超时（BOOT 键在弹窗出现前就被按住）");
+        result = CTAP2_UP_TIMEOUT;
+        goto done;
+    }
+
     /* 阶段一：等待按下。同时盯三件事：界面写入的决定、主机撤销、按键。 */
     while (waited < timeout_ms) {
         const ui_security_decision_t d = ui_service_security_prompt_take_decision();

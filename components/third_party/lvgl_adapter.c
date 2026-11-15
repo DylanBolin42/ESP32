@@ -88,12 +88,14 @@ static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
  * 传入参数：
  *   - indev: [in] 输入设备
  *   - data: [out] 坐标与按压状态
- * 做哪些处理：从触摸 HAL 取一次读数。没有触摸时报告松开。
+ * 做哪些处理：只读 touch_hal 的缓存，不再访问 I2C。主任务的
+ *            ui_input_poll() 每帧会先调用 touch_hal_read() 刷新一次缓存，
+ *            手势识别与 LVGL 因此共用同一份读数。
  * 返回哪些值：无
  */
 static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     touch_point_t p;
-    if (touch_hal_read(&p) == ESP_OK && p.pressed) {
+    if (touch_hal_last(&p) == ESP_OK && p.pressed) {
         data->point.x = p.x;
         data->point.y = p.y;
         data->state = LV_INDEV_STATE_PRESSED;

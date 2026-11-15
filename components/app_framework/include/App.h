@@ -108,6 +108,12 @@ public:
     ui_canvas_handle_t getCanvas() const { return m_canvas; }
 
 protected:
+    /* AppManager 负责生命周期状态机（初始化成功后才进入 RUNNING、切走时置
+       DESTROYED），因此它需要能改写 m_state。把状态留在 App 内部、由派生类
+       各自维护，一旦某个 App 忘记置位，update() 就会永远不画——这类静默失败
+       比一个 friend 声明更难查。 */
+    friend class AppManager;
+
     AppState          m_state  {AppState::UNINITIALIZED};
     ui_canvas_handle_t m_canvas {nullptr};  /**< App 专属 UI 绘制画布句柄 */
 };

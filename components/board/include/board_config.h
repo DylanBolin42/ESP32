@@ -27,6 +27,7 @@ extern "C" {
 #define AXP2101_I2C_ADDR            0x34        /**< AXP2101 PMIC 器件地址 */
 #define PCF85063_I2C_ADDR           0x51        /**< PCF85063 RTC 器件地址 */
 #define ES8311_I2C_ADDR             0x18        /**< ES8311 音频 Codec 器件地址 */
+#define QMI8658_I2C_ADDR            0x6B        /**< QMI8658 六轴 IMU 器件地址（SA0 拉高） */
 #define BOARD_TOUCH_I2C_ADDR        0x38        /**< FT3168 触摸控制器地址（需 TCA9554 先上电） */
 
 /* ========================================================================= */
@@ -52,9 +53,24 @@ extern "C" {
 #define BOARD_I2S_MCLK_PIN          16          /**< I2S 主时钟 MCLK 引脚 */
 #define BOARD_I2S_BCLK_PIN          9           /**< I2S 位时钟 BCLK 引脚 */
 #define BOARD_I2S_LRCK_PIN          45          /**< I2S 左右声道选择 LRCK/WS 引脚 */
-#define BOARD_I2S_DOUT_PIN          10          /**< I2S 扬声器数据输出 DOUT 引脚 */
-#define BOARD_I2S_DIN_PIN           8           /**< I2S 麦克风数据输入 DIN 引脚 */
+/* DOUT/DIN 与官方 BSP（Waveshare-ESP32-components/bsp/esp32_s3_touch_amoled_1_8/
+   include/bsp/esp32_s3_touch_amoled_1_8.h 的 BSP_I2S_DOUT / BSP_I2S_DSIN）一致：
+   DOUT=8、DIN=10。本仓库此前把两者写反了，因为播放通路一直是桩
+   （audio_hal_write 直接丢弃数据）所以从未暴露。 */
+#define BOARD_I2S_DOUT_PIN          8           /**< I2S 扬声器数据输出 DOUT 引脚 */
+#define BOARD_I2S_DIN_PIN           10          /**< I2S 麦克风数据输入 DIN 引脚 */
 #define BOARD_PA_EN_PIN             46          /**< 外部功放使能 PA_EN 引脚 */
+
+/* ========================================================================= */
+/*                            microSD（1-bit SDMMC）                          */
+/* ========================================================================= */
+/* 引脚取自官方 BSP 的 BSP_SD_CLK / BSP_SD_CMD / BSP_SD_D0。板上没有独立卡检测脚
+   （官方 BSP 用 SDMMC_SLOT_NO_CD），也没有片选线——不是 SPI 接法。
+   只接 D0 所以是 1-bit 模式，不是 4-bit。 */
+#define BOARD_SD_CMD_PIN            1           /**< SDMMC CMD 引脚 */
+#define BOARD_SD_CLK_PIN            2           /**< SDMMC CLK 引脚 */
+#define BOARD_SD_D0_PIN             3           /**< SDMMC D0 引脚 */
+#define BOARD_SD_MOUNT_POINT        "/sdcard"   /**< FatFS 挂载点 */
 
 /* ========================================================================= */
 /*                               物理按键与中断                               */

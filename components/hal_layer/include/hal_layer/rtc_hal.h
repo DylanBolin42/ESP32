@@ -7,6 +7,7 @@
 #define RTC_HAL_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include "esp_err.h"
 #include "pcf85063.h"  /* rtc_time_t 定义在驱动层，HAL 向下依赖驱动 */
 
@@ -50,6 +51,25 @@ esp_err_t rtc_hal_get_time(rtc_time_t *time);
  *   - ESP_OK: 设置成功
  */
 esp_err_t rtc_hal_set_time(const rtc_time_t *time);
+
+/**
+ * @brief 读取当前时间并报告可信度
+ *
+ * @details
+ * 传入参数：
+ *   - time: [out] 当前时间
+ *   - oscillator_stopped: [out] true 表示晶振停过或字段越界，时间不可信
+ * 做哪些处理：转交驱动层的带校验读取。
+ * 返回哪些值：
+ *   - ESP_OK: 读取成功
+ *   - ESP_ERR_INVALID_ARG / ESP_ERR_INVALID_STATE: 参数或初始化状态错误
+ */
+esp_err_t rtc_hal_get_time_checked(rtc_time_t *time, bool *oscillator_stopped);
+
+/**
+ * @brief 查询 RTC 是否就绪
+ */
+bool rtc_hal_is_ready(void);
 
 #ifdef __cplusplus
 }

@@ -53,7 +53,10 @@ esp_err_t ui_service_init(void);
  *
  * @details
  * 传入参数：无
- * 做哪些处理：调用 lvgl_adapter_tick() 驱动 LVGL 定时任务与帧渲染。
+ * 做哪些处理：先调用 ui_input_poll() 从触摸控制器取一次读数并识别边缘手势，
+ *             再调用 button_service_poll() 处理 BOOT 键去抖与边沿，
+ *             然后调用 lvgl_adapter_tick() 驱动 LVGL 定时任务与帧渲染，
+ *             最后调用 ui_prompt_update() 处理弹窗的显示/关闭请求。
  *             需在主循环以 ~10ms 间隔周期性调用。
  * 返回哪些值：
  *   - ESP_OK: Tick 执行成功
@@ -143,6 +146,20 @@ esp_err_t ui_service_security_prompt_show(const ui_security_prompt_t *p);
 esp_err_t ui_service_security_prompt_dismiss(void);
 
 /**
+ * @brief 查询安全确认弹窗此刻是否显示在屏幕上
+ *
+ * @details
+ * 传入参数：无
+ * 做哪些处理：转调 ui_prompt_is_active()。标志只在弹窗创建/销毁处更新，
+ *            结果反馈页（SUCCEED / REJECTED / FAILED）不算弹窗。
+ * 返回哪些值：
+ *   - true: 确认弹窗正在屏上
+ *   - false: 没有确认弹窗
+ * @note 可从任意任务调用；BOOT 键与触摸手势据此决定事件归 CTAP2 还是 App。
+ */
+bool ui_service_security_prompt_active(void);
+
+/**
  * @brief 操作结果的三种状态
  *
  * @details
@@ -198,11 +215,15 @@ ui_security_decision_t ui_service_security_prompt_take_decision(void);
  * @details
  * 传入参数：
  *   - app_name: [in] 请求创建画布的 App 名称（用于调试与资源追踪）
- * 做哪些处理：在 LVGL 根节点上分配一个全屏 lv_obj_t 容器作为 App 画布，
- *             将其包装为不透明的 ui_canvas_handle_t 返回给 App 使用。
+ * 做哪些处理：在 ui_prompt 管理的底屏上创建一个全屏、纯黑、无边框、
+ *             无滚动、无内边距的 lv_obj_t 容器，并包装为不透明的
+ *             ui_canvas_handle_t 返回。画布挂到底屏而非当前活动屏幕：
+ *             弹窗显示时活动屏幕是弹窗自己，挂上去会随弹窗一起销毁。
+ *             同一 app_name 重复创建时**复用已有句柄**，不叠出第二张画布。
  * 返回哪些值：
  *   - 非 NULL: 画布句柄创建成功
- *   - NULL: 内存不足或 LVGL 未初始化
+ *   - NULL: 参数为空、底屏未就绪、登记表已满（上限 8）或内存不足
+ * @note 涉及 lv_* 调用，**只能在主任务的 ui_service_update() 路径上调用**。
  */
 ui_canvas_handle_t ui_service_create_app_canvas(const char *app_name);
 
@@ -212,10 +233,12 @@ ui_canvas_handle_t ui_service_create_app_canvas(const char *app_name);
  * @details
  * 传入参数：
  *   - canvas: [in] 由 ui_service_create_app_canvas() 返回的画布句柄
- * 做哪些处理：销毁对应的 LVGL 对象树，释放相关显存与内存。
+ * 做哪些处理：校验句柄确实登记在内部表中，然后调用 lv_obj_delete()
+ *             销毁对应的 LVGL 对象树并从登记表移除。
  * 返回哪些值：
  *   - ESP_OK: 销毁成功
- *   - ESP_ERR_INVALID_ARG: canvas 句柄为空
+ *   - ESP_ERR_INVALID_ARG: canvas 句柄为空，或不在登记表中
+ * @note 涉及 lv_* 调用，**只能在主任务的 ui_service_update() 路径上调用**。
  */
 esp_err_t ui_service_destroy_app_canvas(ui_canvas_handle_t canvas);
 
