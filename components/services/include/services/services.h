@@ -16,6 +16,7 @@
 #include "services/USBService.h"
 #include "services/NotificationService.h"
 #include "services/SettingsService.h"
+#include "services/DeviceService.h"
 #include "services/ButtonService.h"
 #include "services/ui_input.h"
 #include "services/OTAService.h"

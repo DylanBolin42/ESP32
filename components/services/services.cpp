@@ -212,9 +212,30 @@ esp_err_t battery_service_init(void) {
 }
 
 esp_err_t battery_service_get_info(uint8_t *percent, bool *is_charging) {
+    if (percent == NULL || is_charging == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* 先写安全默认值：读取失败时调用方不会拿到未初始化的栈内容。 */
+    *percent     = 0;
+    *is_charging = false;
+
+    /* 电量读取失败必须上报：没接电池时驱动返回 ESP_ERR_NOT_FOUND，
+       界面据此显示 "No battery"，而不是一个看似可信的 0%。
+       旧实现忽略错误码，会把"没电池"与"电量 0%"混为一谈。 */
+    esp_err_t err = battery_hal_get_percentage(percent);
+    if (err != ESP_OK) {
+        *percent = 0;
+        return err;
+    }
+
     bool usb_plugged = false;
-    battery_hal_get_percentage(percent);
-    battery_hal_get_status(is_charging, &usb_plugged);
+    err = battery_hal_get_status(is_charging, &usb_plugged);
+    if (err != ESP_OK) {
+        *is_charging = false;
+        return err;
+    }
+
     return ESP_OK;
 }
 
@@ -261,6 +282,12 @@ esp_err_t services_init_all(void) {
        明确拒绝擦除分区；存储坏掉时设备应降级继续工作，而不是整机起不来。 */
     if (settings_service_init() != ESP_OK) {
         ESP_LOGW(TAG, "SettingsService 初始化失败——设置将无法持久化");
+    }
+
+    /* 亮度/音量必须在 SettingsService 之后：init 会尝试读回已保存的值。
+       失败只警告：HAL 已就绪时默认亮度/音量仍会被下发。 */
+    if (device_service_init() != ESP_OK) {
+        ESP_LOGW(TAG, "DeviceService 初始化失败——亮度/音量可能未应用或无法持久化");
     }
 
     /* BOOT 键服务：button_hal 已在 hal_init_all() 里就绪。 */
