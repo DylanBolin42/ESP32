@@ -6,7 +6,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ESP-IDF firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.8** desktop terminal (ESP32-S3R8, 8 MB PSRAM, 16 MB flash, 368×448 AMOLED with a **CO5300** controller, FT3168 touch behind a TCA9554 IO expander, AXP2101 PMIC, PCF85063 RTC, ES8311 codec).
 
-What the device actually does today: it is a **FIDO2 / CTAP2.1 passkey authenticator** over USB HID (`components/ctap2/`, wired to the board by `main/ctap2_glue.c`), with a touchscreen UI that shows the relying party and asks for user presence (`components/services/ui_prompt.c`). The `ClockApp` / `AIClientApp` / `LinuxMonitorApp` names still present in `components/apps/` are placeholders from the original framework scaffolding — they are registered but draw nothing and are never switched to.
+What the device actually does today: it is a **FIDO2 / CTAP2.1 passkey authenticator** over USB HID (`components/ctap2/`, wired to the board by `main/ctap2_glue.c`), with a touchscreen UI that shows the relying party and asks for user presence (`components/services/ui_prompt.c`), **plus a desktop-terminal app layer** driven by `AppManager`: a clock home screen with an IMU-driven dust animation, an app menu, a pull-down control center (brightness / volume / battery), countdown / stopwatch / alarms, and an SD-card music player (MP3 playback, M4A metadata only). The clock home screen (`"home"`) is the default foreground app.
+
+The authenticator path is unchanged by that app layer: while a security prompt is on screen, `ui_input` and `ButtonService` stop publishing events so touch and BOOT belong to CTAP2.
 
 All documentation, log strings, and code comments are in **Simplified Chinese**. Match that when adding or editing code — do not switch to English comments.
 
@@ -60,25 +62,25 @@ Most "add a thing" tasks touch a specific list in addition to the new file:
 | Adding… | Must also edit |
 | :--- | :--- |
 | HAL peripheral | `components/hal_layer/CMakeLists.txt` (`SRCS`) **and** `hal_init_all()` in `components/hal_layer/hal.c` |
-| Service | new header in `components/services/include/services/`, add it to `services.h`, implement in `services.cpp`, call its `*_init()` from `services_init_all()` |
-| App | register the instance in `apps_register_all()` (`components/apps/apps.cpp`); header in `components/apps/include/` |
-| New system event | `#define` it in `components/event_bus/include/event_bus.h` (IDs are grouped by hex block: `0x00xx` system, `0x01xx` security, `0x02xx` notification, `0x03xx` network) |
+| Service | new header in `components/services/include/services/`, add it to `services.h`, implement in `components/services/<name>.c`, add the source to `components/services/CMakeLists.txt` (`SRCS`), call its `*_init()` from `services_init_all()` |
+| App | register the instance in the array inside `apps_register_all()` (`components/apps/apps.cpp`); header in `components/apps/include/`; source in `components/apps/CMakeLists.txt` (`SRCS`) |
+| New system event | `#define` it in `components/event_bus/include/event_bus.h` (IDs are grouped by hex block; UI touch/gesture are `0x0040`–`0x004F`, timers own `0x0070`–`0x007F`) |
 | GPIO / bus pin | `components/board/include/board_config.h` **only** — never hardcode pins elsewhere |
 | Vendored third-party lib | adapter in `components/third_party/`; never edit the vendored source itself |
 | Managed component (Component Manager) | `idf_component.yml` next to the component, **and** an explicit `REQUIRES` entry in its `CMakeLists.txt` so "who pulled this in" is visible without reading the manifest |
 
-### Known gaps (headers exist, no implementation yet)
+### Known gaps
 
-`components/hal_layer/include/hal_layer/{wifi,imu,storage}_hal.h` declare functions but have **no `.c` files**, are absent from `components/hal_layer/CMakeLists.txt`, and are not called by `hal_init_all()`. Implementing them means creating the source, wiring it into both the CMake list and `hal_init_all()`. `components/hal_layer/hal.h` includes those headers, so they currently only compile as declarations.
+`components/hal_layer/include/hal_layer/{wifi}_hal.h` declares functions but has **no `.c` file**, is absent from `components/hal_layer/CMakeLists.txt`, and is not called by `hal_init_all()`. `imu_hal` and `storage_hal` are now implemented and wired.
 
 `usb_hal` is the exception: it **is** implemented (`components/hal_layer/usb_hal.c`), but `usb_hal_init()` is called from the CTAP2 assembly point (`main/ctap2_usb_glue.c:84`), **not** from `hal_init_all()`. The upstream report callback has to be registered before init — the host may start sending reports the instant it enumerates.
 
-Other stubs that still return success while doing nothing visible:
+Remaining stubs that still return success while doing nothing visible:
 
 - `ui_service_show_toast()` only logs; no toast is drawn. `EVENT_NOTIFICATION_POSTED` therefore has no on-screen effect (including the boot notification in `main/main.cpp`).
-- `ui_service_create_app_canvas()` / `ui_service_destroy_app_canvas()` only log; no canvas object is created.
-- `ClockApp` / `AIClientApp` / `LinuxMonitorApp` are placeholders that draw nothing, and nothing calls `switchToApp()`. The screen is driven entirely by `ui_prompt.c`.
-- If you write documentation or a boot message, describe what the firmware **does**, not the scaffolding that exists. Saying the device has clock/AI/monitor features when it is a FIDO2 authenticator is a defect, not marketing.
+- The `*Service.h` headers left over from the original scaffold (`AIService`, `NetworkService`, `OTAService`, `USBService`, `LinuxMonitorService`, `DisplayService`, `AudioService`) have no implementations. `DeviceService` / `ImuService` / `TimerService` / `MusicService` are the real ones.
+- `AppManager::getState()`-style pause/resume exists but nothing pauses an app in practice.
+- If you write documentation or a boot message, describe what the firmware **does**, not the scaffolding that exists.
 
 Replacing a stub with a real implementation means updating this list in the same commit.
 
@@ -90,7 +92,18 @@ Because dispatch is synchronous, the `data` pointer is only valid for the durati
 
 ## UI / LVGL isolation
 
-Business apps must **never** `#include "lvgl.h"` or call `lv_*`. Apps draw only through the `UIService` abstraction using the opaque `ui_canvas_handle_t` obtained from `ui_service_create_app_canvas()`:
+Business apps must **never** `#include "lvgl.h"`, call `lv_*`, or include `hal_layer/` / `drivers/` headers. Screen content goes through `components/services/include/services/ui_draw.h`, which exposes exactly four primitives on an app canvas (`ui_canvas_handle_t` from `ui_service_create_app_canvas()`):
+
+- `ui_draw_rect(&r)` — filled / rounded rect, circle when `radius ≥ h/2` and `w == h`
+- `ui_draw_text(&t, text)` — four font sizes (14/24/28/48), left/center/right anchoring
+- `ui_draw_create_layer(w, h, &pixels)` — full-screen RGB565 PSRAM layer for per-pixel animation (the clock dust), flushed with `ui_draw_layer_flush()`
+- `ui_draw_reset()` — drop the canvas contents (rebuild-on-change)
+
+These are **retained mode**: every call creates a real object, so create static UI once in `init()`, update changing values with `ui_draw_text_update()` / `ui_draw_rect_update()`, and only `ui_draw_reset()` when the screen layout truly changes. Never create objects unconditionally in `update()`/`draw()` — those run on every main-loop iteration.
+
+Device data reaches an app only through services (never HAL): `DeviceService` (brightness/volume), `ImuService`, `RTCService`, `BatteryService`, `TimerService`, `MusicService`, `SettingsService`.
+
+Still `UIService` that owns the rest of the LVGL surface:
 
 - `ui_service_create_app_canvas(app_name)` / `ui_service_destroy_app_canvas(canvas)`
 - `ui_service_show_toast(title, message, ms, pos)`
@@ -98,7 +111,7 @@ Business apps must **never** `#include "lvgl.h"` or call `lv_*`. Apps draw only 
 - `ui_service_show_security_result(result)` — `SUCCEED` / `REJECTED` / `FAILED` are three distinct states; never collapse "user declined" into `FAILED`
 - `ui_service_security_prompt_resolve(d)` / `ui_service_security_prompt_take_decision()` — the shared decision slot
 
-`UIService` is the sole LVGL caller; it bridges to `components/third_party/lvgl_adapter.{h,c}`. LVGL **9.6** is pulled in by the IDF Component Manager (`lvgl/lvgl: ^9.6.0` in `components/services/idf_component.yml`) and is **not** vendored into the repo. The screen is actually driven today: `components/services/ui_prompt.c` draws the idle screen, the security prompt, and the result screens.
+`UIService` is the sole LVGL caller; it bridges to `components/third_party/lvgl_adapter.{h,c}`. LVGL **9.6** is pulled in by the IDF Component Manager (`lvgl/lvgl: ^9.6.0` in `components/services/idf_component.yml`) and is **not** vendored into the repo. The screen is driven by `components/services/ui_prompt.c` (idle screen, security prompt, result screens) plus the active app's canvas.
 
 Rendering is **partial render into two 40-line PSRAM buffers, then one full-screen transfer** per frame from a separate PSRAM composite buffer. Arbitrary small windows produce torn edges on this panel; a full-screen window is stable (~50 fps, ~14.7 ms per transfer at 80 MHz QSPI). Any `lv_*` call must stay on the main-task `ui_service_update()` path — the prompt API only sets flags so it can be called from the CTAP2 worker task.
 
@@ -108,7 +121,17 @@ Rendering is **partial render into two 40-line PSRAM buffers, then one full-scre
 
 `AppFramework::App` (`components/app_framework/include/App.h`) is a pure-virtual interface: `init / update / draw / onEvent / destroy / getName`. `AppManager` is a singleton that owns registered apps and calls `update()` then `draw()` on the active app each frame.
 
-Note: `AppManager::switchToApp()` calls `destroy()` on the current app before `init()`-ing the target, so **apps must be safely re-initializable** (re-create their canvas in `init()`, release it in `destroy()`). `getState()`/`pauseCurrentApp` exist but are stubs.
+`onEvent()` returns `bool` — `true` means "I handled it". `AppManager` forwards touch (`EVENT_UI_TOUCH_*`), BOOT (`EVENT_KEY_BOOT_*`) and swipe events to the foreground app, then falls back to a **name-based default routing** when the app declines:
+
+| Event | Default action |
+| :--- | :--- |
+| `EVENT_KEY_BOOT_DOWN` | in `home` → switch to `menu`; anywhere else → switch to `home` |
+| `EVENT_UI_SWIPE_DOWN` | not in `control` → switch to `control` |
+| `EVENT_UI_SWIPE_UP` | not in `home` → switch to `home` |
+
+The names live in `namespace AppNames` (`home` / `menu` / `control`); the manager never includes a concrete app's header. An app must call `AppManager::requestSwitchTo()` from its own event callback — calling `switchToApp()` there would destroy the app while its own call stack is still on it.
+
+Note: `AppManager::switchToApp()` calls `destroy()` on the current app before `init()`-ing the target, so **apps must be safely re-initializable** (re-create their canvas in `init()`, release it in `destroy()`), and anything that must survive a screen change (countdown, stopwatch, alarms) belongs in a service, not in the app.
 
 ## Code conventions
 

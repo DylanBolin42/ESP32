@@ -55,6 +55,8 @@ static const char *TAG = "TIMER_SERVICE";
 #define COUNTDOWN_MAX_US        ((uint64_t)TIMER_SERVICE_COUNTDOWN_MAX_SEC * 1000000ULL)
 
 /* ---- 响铃参数 ---- */
+/** 音频通路租约的持有者标识（与音乐播放器共用 codec，见 audio_hal.h）。 */
+#define TIMER_AUDIO_OWNER           "alarm"
 #define RING_SAMPLE_RATE        16000u                     /**< 16 kHz 单声道 16 bit */
 #define RING_TONE_HZ            880u                       /**< A5，容易听见 */
 #define RING_BURST_MS           200u
@@ -857,10 +859,10 @@ static void alarm_request_ring(uint8_t index) {
  *   - arg: [in] 未使用
  * 做哪些处理：
  *   1. 等待任务通知；
- *   2. audio_hal_open() 失败时只告警并清掉响铃状态（界面照常报警）；
+ *   2. audio_hal_acquire() 失败时只告警并清掉响铃状态（界面照常报警）；
  *   3. 分若干次写入静态方波缓冲，每次约 200 ms；
  *   4. 收到停止请求或响铃代号变化时提前退出；
- *   5. 无论成功与否都尝试 audio_hal_close()，并把状态清干净。
+ *   5. 无论成功与否都尝试 audio_hal_release()，并把状态清干净。
  * 返回哪些值：无（任务不返回）
  */
 static void timer_ring_task(void *arg) {
@@ -873,7 +875,9 @@ static void timer_ring_task(void *arg) {
         uint32_t generation = s_ring_generation;
         portEXIT_CRITICAL(&s_lock);
 
-        esp_err_t err = audio_hal_open(RING_SAMPLE_RATE);
+        /* 租约：音乐播放器可能正持有 codec（采样率通常与响铃不同），
+           此时 acquire 返回忙，走"只报警不发声"的降级路径。 */
+        esp_err_t err = audio_hal_acquire(TIMER_AUDIO_OWNER, RING_SAMPLE_RATE);
         if (err != ESP_OK) {
             /* 降级路径：codec 被占用或 HAL 不可用时只报警不发声。 */
             ESP_LOGW(TAG, "音频 codec 打开失败(%s)，本次闹钟只报警不发声",
@@ -892,9 +896,10 @@ static void timer_ring_task(void *arg) {
                 }
             }
 
-            esp_err_t close_err = audio_hal_close();
+            /* 只归还自己的租约：音乐播放器还持有通路时 codec 不会被关掉。 */
+            esp_err_t close_err = audio_hal_release(TIMER_AUDIO_OWNER);
             if (close_err != ESP_OK) {
-                ESP_LOGW(TAG, "响铃结束后关闭 codec 失败: %s", esp_err_to_name(close_err));
+                ESP_LOGW(TAG, "响铃结束后归还音频通路失败: %s", esp_err_to_name(close_err));
             }
         }
 

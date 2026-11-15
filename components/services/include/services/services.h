@@ -19,6 +19,7 @@
 #include "services/DeviceService.h"
 #include "services/ButtonService.h"
 #include "services/TimerService.h"
+#include "services/MusicService.h"
 #include "services/ui_input.h"
 #include "services/OTAService.h"
 #include "services/UIService.h"

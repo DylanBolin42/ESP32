@@ -28,33 +28,8 @@ static const char *TAG = "CONTROL_APP";
 namespace {
 
 /** NVS 键名；命名空间由 SettingsService 固定为 "settings"。 */
-constexpr const char *KEY_BRIGHTNESS = "brightness";
-constexpr const char *KEY_VOLUME     = "volume";
-
-/**
- * @brief 从 NVS 读回用户保存过的亮度与音量
- *
- * @details
- * 传入参数：
- *   - brightness: [in,out] 入参为默认值，读到设置时被覆盖
- *   - volume: [in,out] 同上
- * 做哪些处理：逐项调用 settings_service_get_u8()；键不存在或服务不可用时
- *            保持默认值并只打一条警告（设备降级运行，不阻断界面）。
- * 返回哪些值：无
- */
-void load_saved_values(uint8_t *brightness, uint8_t *volume) {
-    esp_err_t err = settings_service_get_u8(KEY_BRIGHTNESS, brightness,
-                                            *brightness);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "读取已保存的亮度失败(%s)，使用默认值 %u%%",
-                 esp_err_to_name(err), (unsigned)*brightness);
-    }
-    err = settings_service_get_u8(KEY_VOLUME, volume, *volume);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "读取已保存的音量失败(%s)，使用默认值 %u%%",
-                 esp_err_to_name(err), (unsigned)*volume);
-    }
-}
+constexpr const char *KEY_BRIGHTNESS = DEVICE_SERVICE_KEY_BRIGHTNESS;
+constexpr const char *KEY_VOLUME     = DEVICE_SERVICE_KEY_VOLUME;
 
 /**
  * @brief 把当前亮度与音量写入 NVS
@@ -227,21 +202,8 @@ esp_err_t ControlApp::init() {
         return ESP_FAIL;
     }
 
-    /* 持久化由 App 负责：服务之间不允许互相调用（见 DeviceService.h）。
-       先读回用户保存过的值并下发，读不到就用 DeviceService 的默认值。 */
-    uint8_t saved_brightness = DEVICE_SERVICE_DEFAULT_BRIGHTNESS;
-    uint8_t saved_volume     = DEVICE_SERVICE_DEFAULT_VOLUME;
-    load_saved_values(&saved_brightness, &saved_volume);
-
-    esp_err_t err = device_service_set_brightness(saved_brightness);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "应用已保存的亮度失败: %s", esp_err_to_name(err));
-    }
-    err = device_service_set_volume(saved_volume);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "应用已保存的音量失败: %s", esp_err_to_name(err));
-    }
-
+    /* 用户保存的值已由服务装配点（services_init_all）读回并下发，
+       本 App 只负责在交互结束时落盘。 */
     m_brightness        = device_service_get_brightness();
     m_volume            = device_service_get_volume();
     m_drag              = DragTarget::NONE;
@@ -252,7 +214,7 @@ esp_err_t ControlApp::init() {
     m_battery_text[0]   = '\0';
     m_last_battery_ms   = 0;
 
-    err = buildUi();
+    esp_err_t err = buildUi();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "建立控制中心界面失败: %s", esp_err_to_name(err));
         esp_err_t destroy_err = ui_service_destroy_app_canvas(m_canvas);

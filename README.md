@@ -2,6 +2,10 @@
 
 本工程是基于 **ESP-IDF** 的高可扩展、高模块化 ESP32-S3 固件架构项目，专门针对 **Waveshare ESP32-S3-Touch-AMOLED-1.8** 硬件平台设计。
 
+设备今天做两件事：一是 **FIDO2 / CTAP2.1 passkey 认证器**（USB HID，屏上确认用户到场），
+二是 **桌面终端**——时钟主页（含重力尘埃动画）、应用菜单、下拉控制中心（亮度/音量/电量）、
+倒计时/秒表/闹钟、microSD 音乐播放器（MP3 播放，M4A 仅解析元数据）。
+
 ---
 
 ## 1. 硬件平台与管脚定义 (Hardware Pinout)
@@ -54,6 +58,11 @@
 | `EVENT_RTC_TICK` | `0x0030` | RTC 硬件时间每秒/每分 Tick | `rtc_time_t` (`RTCService`) |
 | `EVENT_UI_SWIPE_DOWN` | `0x0040` | 从屏幕顶部下拉 | 无载荷 (`ui_input.c`)，用于打开控制中心 |
 | `EVENT_UI_SWIPE_UP` | `0x0041` | 从屏幕底部上滑 | 无载荷 (`ui_input.c`) |
+| `EVENT_UI_TOUCH_DOWN` | `0x0042` | `ui_touch_payload_t`（屏幕坐标，`services/ui_events.h`） |
+| `EVENT_UI_TOUCH_MOVE` | `0x0043` | 同上，坐标有变化才发布 |
+| `EVENT_UI_TOUCH_UP` | `0x0044` | 同上，坐标为抬起点 |
+| `EVENT_TIMER_COUNTDOWN_DONE` | `0x0070` | 无载荷 (`TimerService`)，倒计时归零 |
+| `EVENT_TIMER_ALARM_FIRED` | `0x0071` | `timer_alarm_event_t` (`TimerService`) |
 | `EVENT_SECURITY_PROMPT_SHOWN` | `0x0100` | 安全确认弹窗已在屏幕上 | 无载荷 (`ui_prompt.c`)，BOOT/手势据此让位给 CTAP2 |
 | `EVENT_SECURITY_PROMPT_HIDDEN` | `0x0101` | 安全确认弹窗已关闭 | 无载荷 (`ui_prompt.c`) |
 | `EVENT_NOTIFICATION_POSTED`| `0x0200` | 全局系统通知发布 | `notification_payload_t` (`NotificationService`) |
@@ -98,7 +107,7 @@ firmware/
     ├── event_bus/                  # [C/C++] 全局统一事件发布/订阅中心 (Pub/Sub)
     ├── services/                   # [C++] 业务服务层 (UIService, NotificationService 等) 与界面实现 ui_prompt.c
     ├── app_framework/              # [C++] App 纯虚基类与 AppManager 生命周期调度器
-    ├── apps/                       # [C++] 独立业务 App (ClockApp, AIClientApp, LinuxMonitorApp，目前均为占位桩)
+    ├── apps/                       # [C++] 独立业务 App：home / menu / control / countdown / stopwatch / alarm / music
     └── third_party/                # 第三方库隔离区：lvgl_adapter.c 把 LVGL 桥接到 display_hal；LVGL 本体由组件管理器拉取
 ```
 
@@ -142,7 +151,10 @@ MKEK = HMAC-SHA256(eFuse BLOCK_KEY5, "ctap2-mkek-v1")
 
 ### UI 访问规则
 * **业务 App 严禁** 直接 `#include "lvgl.h"` 或调用任何 `lv_*` 原生函数。
-* 所有图形操作必须通过 `UIService` 提供的抽象接口进行：
+* 所有图形操作必须通过 `UIService` 提供的抽象接口进行。
+  App 的实际绘制走 `services/ui_draw.h`：矩形（含圆角/圆）、文本（14/24/28/48 四档）、
+  以及用于逐像素动画的 RGB565 像素层。原语是保留模式的——静态内容建一次，
+  每帧只就地更新变化的值，不要每帧新建对象。
   - `ui_service_create_app_canvas(app_name)` / `ui_service_destroy_app_canvas(canvas)` — App 画布生命周期
   - `ui_service_show_toast(title, message, ms, pos)` — 弹出 Toast 通知条
   - `ui_service_security_prompt_show(&p)` / `ui_service_security_prompt_dismiss()` — 安全确认弹窗（**只置标志，真正的界面创建在主任务里做，因此可从任意任务调用**）
@@ -194,3 +206,34 @@ LVGL **9.6** 由 IDF 组件管理器引入（`components/services/idf_component.
 | `factory` | `0x10000` | **4 MB** | 应用；接入 LVGL 后固件已超过 1 MB，原 1 MB 分区放不下 |
 | `ctaplog` | `0x410000` | 64 KB | 日志镜像，USB 起不来时可脱离设备读出 |
 | `coredump` | `0x420000` | 64 KB | panic 现场，事后 `idf.py coredump-info` 解调用栈 |
+
+---
+
+## 8. 桌面终端功能与服务
+
+应用层由 `AppManager` 调度，前台 App 通过 `App::onEvent()` 消费触摸/按键；未消费时
+按名称约定走默认导航（`home` / `menu` / `control`），详见 `AppManager.h`。
+
+| App（注册名） | 作用 | 依赖服务 |
+| :--- | :--- | :--- |
+| `home` | 时钟主页：RTC 时间、触摸设时、IMU 重力驱动的尘埃动画 | `RTCService`、`ImuService` |
+| `menu` | 按注册表自动枚举应用，两列网格切换 | `AppManager` |
+| `control` | 顶部下拉进入：亮度/音量滑条、电池百分比 | `DeviceService`、`BatteryService` |
+| `countdown` | 倒计时，BOOT 开始/暂停 | `TimerService` |
+| `stopwatch` | 秒表与计次，BOOT 开始/计次/继续 | `TimerService` |
+| `alarm` | 4 个闹钟，按 RTC 触发并响铃 | `TimerService` |
+| `music` | SD 卡曲库、筛选、播放控制 | `MusicService` |
+
+几个必须知道的实现约定：
+
+- **计时状态在服务里，不在 App 里**：`AppManager::switchToApp()` 会销毁旧 App，
+  所以倒计时/秒表/闹钟必须由 `TimerService` 持有，切界面不停表。
+- **音频通路走租约**：音乐播放器与闹钟响铃共用 ES8311。两边都必须
+  `audio_hal_acquire(owner, rate)` / `audio_hal_release(owner)`，最后一个使用方
+  归还时才真正关闭 codec。采样率冲突时 `acquire` 返回忙，闹钟降级为「只报警不发声」，
+  而不是把正在播放的音乐关掉。
+- **音量只有一个真相源**：硬件。持久化归控制中心 App（键 `volume`），
+  `MusicService` 只下发不落盘；开机由 `services_init_all()` 这个装配点读回并注入，
+  所以不必打开一次控制中心才生效。
+- **SD 卡不是必需品**：未插卡时 `MusicService` 初始化仍返回成功，界面显示
+  `"No SD card"`，其它功能不受影响。

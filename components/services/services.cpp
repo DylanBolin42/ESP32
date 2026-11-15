@@ -11,6 +11,7 @@
 #include "services/RTCService.h"
 #include "services/ButtonService.h"
 #include "services/TimerService.h"
+#include "services/MusicService.h"
 #include "services/ui_input.h"
 #include "services/ui_prompt.h"
 #include "services/ui_draw.h"
@@ -285,10 +286,29 @@ esp_err_t services_init_all(void) {
         ESP_LOGW(TAG, "SettingsService 初始化失败——设置将无法持久化");
     }
 
-    /* 亮度/音量必须在 SettingsService 之后：init 会尝试读回已保存的值。
-       失败只警告：HAL 已就绪时默认亮度/音量仍会被下发。 */
+    /* 亮度/音量服务只负责下发，自己不读 NVS（服务之间不得互相调用）。
+       这里是**装配点**：由它把 SettingsService 里保存的值注入 DeviceService。
+       不在这里做的话，用户保存的亮度/音量要等打开一次控制中心才生效。 */
     if (device_service_init() != ESP_OK) {
-        ESP_LOGW(TAG, "DeviceService 初始化失败——亮度/音量可能未应用或无法持久化");
+        ESP_LOGW(TAG, "DeviceService 初始化失败——亮度/音量可能未应用");
+    }
+    uint8_t saved_brightness = DEVICE_SERVICE_DEFAULT_BRIGHTNESS;
+    uint8_t saved_volume     = DEVICE_SERVICE_DEFAULT_VOLUME;
+    if (settings_service_get_u8(DEVICE_SERVICE_KEY_BRIGHTNESS, &saved_brightness,
+                                DEVICE_SERVICE_DEFAULT_BRIGHTNESS) != ESP_OK) {
+        ESP_LOGW(TAG, "读取已保存的亮度失败，使用默认值 %u%%",
+                 (unsigned)saved_brightness);
+    }
+    if (settings_service_get_u8(DEVICE_SERVICE_KEY_VOLUME, &saved_volume,
+                                DEVICE_SERVICE_DEFAULT_VOLUME) != ESP_OK) {
+        ESP_LOGW(TAG, "读取已保存的音量失败，使用默认值 %u%%",
+                 (unsigned)saved_volume);
+    }
+    if (device_service_set_brightness(saved_brightness) != ESP_OK) {
+        ESP_LOGW(TAG, "下发已保存的亮度失败");
+    }
+    if (device_service_set_volume(saved_volume) != ESP_OK) {
+        ESP_LOGW(TAG, "下发已保存的音量失败");
     }
 
     /* BOOT 键服务：button_hal 已在 hal_init_all() 里就绪。 */
@@ -305,6 +325,13 @@ esp_err_t services_init_all(void) {
     /* 手势识别：只在主任务轮询，失败只影响下拉/上滑手势。 */
     if (ui_input_init() != ESP_OK) {
         ESP_LOGW(TAG, "手势输入初始化失败——顶部下拉将不可用");
+    }
+
+    /* 音乐服务：没插 SD 卡是正常状态（扫描进入 FAILED 并提示 "No SD card"），
+       初始化失败也只降级为“播放器不可用”，不能阻止设备启动。
+       本服务不碰 NVS——音量持久化归控制中心的 ControlApp。 */
+    if (music_service_init() != ESP_OK) {
+        ESP_LOGW(TAG, "MusicService 初始化失败——音乐播放器不可用");
     }
 
     ESP_LOGI(TAG, "全部系统服务初始化完成");

@@ -31,16 +31,14 @@
  *
  * ## 响铃与音频通路
  *
- * 响铃由服务内的独立任务用 `audio_hal_open(16000)` + `audio_hal_write()`
- * 播放一段方波，约 3 秒后自动停止并关闭 codec。**降级路径**：`audio_hal_open()`
- * 失败（codec 被别的模块占用、HAL 初始化失败等）时只打日志、不发声，
- * 但 `EVENT_TIMER_ALARM_FIRED` 照常发布，界面照常报警。
+ * 响铃由服务内的独立任务用 `audio_hal_acquire("alarm", 16000)` + `audio_hal_write()`
+ * 播放一段方波，约 3 秒后自动停止并归还通路。**降级路径**：`audio_hal_acquire()`
+ * 失败（音乐播放器正以别的采样率占用 codec、HAL 初始化失败等）时只打日志、
+ * 不发声，但 `EVENT_TIMER_ALARM_FIRED` 照常发布，界面照常报警。
  *
- * @note 与音乐播放器分支合并后，两者会争用同一个 ES8311 codec：
- *       `audio_hal` 没有"当前是否已打开"的查询接口，本服务无法区分
- *       "codec 本来是关的" 与 "音乐播放器正占着"，响铃结束时的
- *       `audio_hal_close()` 可能把播放器的通路一起关掉。合并时需要在
- *       audio_hal 上补一个占用/租约机制，而不是在两边各自猜。
+ * @note 与音乐播放器共用同一个 ES8311 codec，因此两边都必须走
+ *       `audio_hal_acquire()/release()` 租约：最后一个使用方归还时才真正
+ *       关闭 codec，先结束的一方不会把另一方正在播的流关掉。
  */
 
 #ifndef TIMER_SERVICE_H

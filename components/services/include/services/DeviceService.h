@@ -28,6 +28,10 @@
 extern "C" {
 #endif
 
+/** NVS 键名（命名空间由 SettingsService 固定为 "settings"）。 */
+#define DEVICE_SERVICE_KEY_BRIGHTNESS      "brightness"
+#define DEVICE_SERVICE_KEY_VOLUME          "volume"
+
 /** 从未保存过设置时使用的默认亮度（百分比） */
 #define DEVICE_SERVICE_DEFAULT_BRIGHTNESS  80
 /** 从未保存过设置时使用的默认音量（百分比） */

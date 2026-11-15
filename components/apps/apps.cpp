@@ -20,6 +20,7 @@
 #include "CountdownApp.h"
 #include "HomeApp.h"
 #include "MenuApp.h"
+#include "MusicApp.h"
 #include "StopwatchApp.h"
 
 static const char *TAG = "APPS_INIT";
@@ -49,6 +50,7 @@ extern "C" esp_err_t apps_register_all(void) {
         std::make_shared<Apps::CountdownApp>(),
         std::make_shared<Apps::StopwatchApp>(),
         std::make_shared<Apps::AlarmApp>(),
+        std::make_shared<Apps::MusicApp>(),
     };
 
     for (const auto &app : apps) {
