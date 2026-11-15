@@ -11,6 +11,7 @@
 #include "services/AudioService.h"
 #include "services/BatteryService.h"
 #include "services/RTCService.h"
+#include "services/ImuService.h"
 #include "services/NetworkService.h"
 #include "services/USBService.h"
 #include "services/NotificationService.h"
