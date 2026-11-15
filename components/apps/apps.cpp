@@ -8,8 +8,13 @@
  * 应用菜单里（菜单按注册表枚举），等于对用户撒谎。
  */
 
+#include <memory>
+
 #include "esp_log.h"
 #include "AppManager.h"
+#include "AlarmApp.h"
+#include "CountdownApp.h"
+#include "StopwatchApp.h"
 
 static const char *TAG = "APPS_INIT";
 
@@ -30,8 +35,20 @@ static const char *TAG = "APPS_INIT";
 extern "C" esp_err_t apps_register_all(void) {
     auto &mgr = AppFramework::AppManager::getInstance();
 
-    /* 各 App 在此注册，例如：
-       mgr.registerApp(std::make_shared<Apps::HomeApp>()); */
+    /* 计时相关三款应用。名称（countdown / stopwatch / alarm）是菜单条目
+       与 AppManager 按名称查找的约定，不要改。 */
+    const std::shared_ptr<AppFramework::App> timer_apps[] = {
+        std::make_shared<Apps::CountdownApp>(),
+        std::make_shared<Apps::StopwatchApp>(),
+        std::make_shared<Apps::AlarmApp>(),
+    };
+    for (const auto &app : timer_apps) {
+        esp_err_t err = mgr.registerApp(app);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "注册 App 失败: %s (%s)", app->getName(), esp_err_to_name(err));
+            return err;
+        }
+    }
 
     esp_err_t err = mgr.beginEventRouting();
     if (err != ESP_OK) {

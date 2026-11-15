@@ -10,6 +10,7 @@
 #include "services/BatteryService.h"
 #include "services/RTCService.h"
 #include "services/ButtonService.h"
+#include "services/TimerService.h"
 #include "services/ui_input.h"
 #include "services/ui_prompt.h"
 #include "services/ui_draw.h"
@@ -252,6 +253,12 @@ esp_err_t services_init_all(void) {
     /* BOOT 键服务：button_hal 已在 hal_init_all() 里就绪。 */
     if (button_service_init() != ESP_OK) {
         ESP_LOGW(TAG, "ButtonService 初始化失败——BOOT 键事件不可用");
+    }
+
+    /* 计时服务：放在 SettingsService 之后——它直接读写同一个 NVS 命名空间
+       以持久化闹钟。失败只警告，认证器与其余界面照常工作。 */
+    if (timer_service_init() != ESP_OK) {
+        ESP_LOGW(TAG, "TimerService 初始化失败——倒计时/秒表/闹钟不可用");
     }
 
     /* 手势识别：只在主任务轮询，失败只影响下拉/上滑手势。 */
