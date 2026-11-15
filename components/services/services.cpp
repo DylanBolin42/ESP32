@@ -10,6 +10,7 @@
 #include "services/BatteryService.h"
 #include "services/RTCService.h"
 #include "services/ButtonService.h"
+#include "services/MusicService.h"
 #include "services/ui_input.h"
 #include "services/ui_prompt.h"
 #include "services/ui_draw.h"
@@ -257,6 +258,13 @@ esp_err_t services_init_all(void) {
     /* 手势识别：只在主任务轮询，失败只影响下拉/上滑手势。 */
     if (ui_input_init() != ESP_OK) {
         ESP_LOGW(TAG, "手势输入初始化失败——顶部下拉将不可用");
+    }
+
+    /* 音乐服务：放在 SettingsService 之后，音量才能读到持久化值。
+       没插 SD 卡是正常状态（扫描会进入 FAILED 并提示 "No SD card"），
+       初始化失败也只降级为“播放器不可用”，不能阻止设备启动。 */
+    if (music_service_init() != ESP_OK) {
+        ESP_LOGW(TAG, "MusicService 初始化失败——音乐播放器不可用");
     }
 
     ESP_LOGI(TAG, "全部系统服务初始化完成");

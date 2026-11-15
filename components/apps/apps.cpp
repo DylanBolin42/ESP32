@@ -10,6 +10,7 @@
 
 #include "esp_log.h"
 #include "AppManager.h"
+#include "MusicApp.h"
 
 static const char *TAG = "APPS_INIT";
 
@@ -33,10 +34,25 @@ extern "C" esp_err_t apps_register_all(void) {
     /* 各 App 在此注册，例如：
        mgr.registerApp(std::make_shared<Apps::HomeApp>()); */
 
-    esp_err_t err = mgr.beginEventRouting();
+    /* 音乐播放器：注册名必须恰好是 "music"（菜单按注册名枚举）。 */
+    esp_err_t err = mgr.registerApp(std::make_shared<Apps::MusicApp>());
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "MusicApp 注册失败: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = mgr.beginEventRouting();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "全局事件路由启动失败: %s", esp_err_to_name(err));
         return err;
+    }
+
+    /* 本分支没有 home / menu App。若最终合并的代码里存在 "home"，
+       beginEventRouting() 已经把它排成默认界面，这里绝不能覆盖；只有在
+       完全没有 home 时才退而把音乐播放器设为默认界面，避免屏幕停在
+       空白的底屏上。 */
+    if (mgr.findApp(AppFramework::AppNames::HOME) == nullptr) {
+        mgr.requestSwitchTo("music");
     }
 
     ESP_LOGI(TAG, "App 注册完成（共 %u 个），已启动全局事件路由",
