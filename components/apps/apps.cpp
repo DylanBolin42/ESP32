@@ -6,10 +6,13 @@
  * 应用列表由各功能分支在此追加。原来的 ClockApp / AIClientApp /
  * LinuxMonitorApp 三个占位 App 已删除：它们不绘制任何界面，却会出现在
  * 应用菜单里（菜单按注册表枚举），等于对用户撒谎。
+ *
+ * 当前注册：控制中心（ControlApp，名称 "control"）。
  */
 
 #include "esp_log.h"
 #include "AppManager.h"
+#include "ControlApp.h"
 
 static const char *TAG = "APPS_INIT";
 
@@ -30,10 +33,14 @@ static const char *TAG = "APPS_INIT";
 extern "C" esp_err_t apps_register_all(void) {
     auto &mgr = AppFramework::AppManager::getInstance();
 
-    /* 各 App 在此注册，例如：
-       mgr.registerApp(std::make_shared<Apps::HomeApp>()); */
+    /* 控制中心：名称固定为 "control"，顶部下拉时由 AppManager 的默认路由切过来。 */
+    esp_err_t err = mgr.registerApp(std::make_shared<Apps::ControlApp>());
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "注册 ControlApp 失败: %s", esp_err_to_name(err));
+        return err;
+    }
 
-    esp_err_t err = mgr.beginEventRouting();
+    err = mgr.beginEventRouting();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "全局事件路由启动失败: %s", esp_err_to_name(err));
         return err;
