@@ -12,6 +12,7 @@
 #include "services/ButtonService.h"
 #include "services/ui_input.h"
 #include "services/ui_prompt.h"
+#include "services/ui_draw.h"
 #include "event_bus.h"
 #include "hal_layer/hal.h"
 #include "lvgl_adapter.h"
@@ -158,6 +159,9 @@ esp_err_t ui_service_destroy_app_canvas(ui_canvas_handle_t canvas) {
     for (int i = 0; i < UI_CANVAS_MAX; i++) {
         if (s_canvases[i].obj == (lv_obj_t *)canvas) {
             ESP_LOGI(TAG, "[UIService] 销毁 App 画布: %s", s_canvases[i].app_name);
+            /* 先释放本模块分配的像素层缓冲区（LVGL 只删对象，不会释放外部缓冲），
+               再删除画布对象树。 */
+            ui_draw_canvas_cleanup(canvas);
             lv_obj_delete(s_canvases[i].obj);
             s_canvases[i].obj = NULL;
             s_canvases[i].app_name[0] = '\0';

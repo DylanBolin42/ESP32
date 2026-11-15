@@ -3,36 +3,43 @@
  * @brief 应用集中注册与初始化实现
  *
  * @details
- * 注册 ClockApp / AIClientApp / LinuxMonitorApp 三个占位 App。
- * 三者目前都只打日志、不绘制界面，也没有任何代码调用 switchToApp() 把它们
- * 切到前台——屏幕上的一切由 UIService（空闲画面与安全确认弹窗）负责。
- * 保留注册是为了让 App 框架的生命周期随时可验证，而不是因为它们已经可用。
+ * 应用列表由各功能分支在此追加。原来的 ClockApp / AIClientApp /
+ * LinuxMonitorApp 三个占位 App 已删除：它们不绘制任何界面，却会出现在
+ * 应用菜单里（菜单按注册表枚举），等于对用户撒谎。
  */
 
 #include "esp_log.h"
 #include "AppManager.h"
-#include "ClockApp.h"
-#include "AIClientApp.h"
-#include "LinuxMonitorApp.h"
 
 static const char *TAG = "APPS_INIT";
 
 /**
  * @brief 注册并初始化所有板载独立应用
- * 
+ *
  * @details
  * 传入参数：无
- * 做哪些处理：向 AppManager 统一注册 ClockApp, AIClientApp, LinuxMonitorApp 实例。
+ * 做哪些处理：
+ *   1. 向 AppManager 注册本工程的全部 App 实例。注册顺序即应用菜单的显示
+ *      顺序，有先后偏好时按偏好顺序注册；
+ *   2. 调用 AppManager::beginEventRouting() 启动全局事件路由，并把
+ *      AppNames::HOME 置为默认界面。
  * 返回哪些值：
- *   - ESP_OK: 注册成功
+ *   - ESP_OK: 注册与事件路由均成功
+ *   - 其它: 事件订阅失败的错误码
  */
 extern "C" esp_err_t apps_register_all(void) {
     auto &mgr = AppFramework::AppManager::getInstance();
 
-    mgr.registerApp(std::make_shared<Apps::ClockApp>());
-    mgr.registerApp(std::make_shared<Apps::AIClientApp>());
-    mgr.registerApp(std::make_shared<Apps::LinuxMonitorApp>());
+    /* 各 App 在此注册，例如：
+       mgr.registerApp(std::make_shared<Apps::HomeApp>()); */
 
-    ESP_LOGI(TAG, "全部 App（Clock、AIClient、LinuxMonitor）已注册到 AppManager");
+    esp_err_t err = mgr.beginEventRouting();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "全局事件路由启动失败: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    ESP_LOGI(TAG, "App 注册完成（共 %u 个），已启动全局事件路由",
+             (unsigned)mgr.getApps().size());
     return ESP_OK;
 }

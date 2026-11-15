@@ -9,6 +9,7 @@
  */
 
 #include "services/ui_input.h"
+#include "services/ui_events.h"
 #include "hal_layer/touch_hal.h"
 #include "board_config.h"
 #include "event_bus.h"
@@ -68,6 +69,33 @@ esp_err_t ui_input_init(void) {
     }
     return event_bus_subscribe(EVENT_SECURITY_PROMPT_HIDDEN,
                                on_security_prompt_event, NULL);
+}
+
+/**
+ * @brief 发布一个触摸点事件
+ *
+ * @details
+ * 传入参数：
+ *   - event_id: [in] EVENT_UI_TOUCH_DOWN / MOVE / UP
+ *   - x / y: [in] 屏幕坐标
+ * 做哪些处理：安全弹窗活跃时不发布——那段时间的触摸属于 CTAP2 的确认流程，
+ *            App 不该收到。载荷是栈上变量，靠 event_bus 的同步分发保证
+ *            回调期间有效（订阅方必须拷走，不能存指针）。
+ * 返回哪些值：无
+ */
+static void publish_touch(uint32_t event_id, int32_t x, int32_t y) {
+    if (s_prompt_active) {
+        return;
+    }
+    ui_touch_payload_t payload = {
+        .x = (int16_t)x,
+        .y = (int16_t)y,
+    };
+    esp_err_t err = event_bus_publish(event_id, UI_INPUT_SENDER_ID,
+                                      &payload, sizeof(payload));
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "发布触摸事件 0x%04X 失败: %s", (unsigned)event_id, esp_err_to_name(err));
+    }
 }
 
 /**
@@ -142,11 +170,16 @@ void ui_input_poll(void) {
             s_tracking = true;
             s_start_x = p.x;
             s_start_y = p.y;
+            publish_touch(EVENT_UI_TOUCH_DOWN, p.x, p.y);
+        } else if (p.x != s_last_x || p.y != s_last_y) {
+            publish_touch(EVENT_UI_TOUCH_MOVE, p.x, p.y);
         }
         s_last_x = p.x;
         s_last_y = p.y;
     } else if (s_tracking) {
         s_tracking = false;
+        /* 抬起点用最近一次按下的坐标：控制器在松开那一帧通常已经不再报点。 */
+        publish_touch(EVENT_UI_TOUCH_UP, s_last_x, s_last_y);
         recognize_gesture();
     }
 }

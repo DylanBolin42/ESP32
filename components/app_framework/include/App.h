@@ -68,11 +68,20 @@ public:
      *
      * @details
      * 传入参数：
-     *   - event_msg: [in] EventBus 分发的通用事件结构体指针
-     * 做哪些处理：按事件 ID 分类响应（如按键事件、电量变化、RTC Tick 等）。
-     * 返回哪些值：无
+     *   - event_msg: [in] EventBus 分发的通用事件结构体指针；data 指针仅在
+     *               回调期间有效，需要留存内容时必须自己拷贝
+     * 做哪些处理：按事件 ID 分类响应。当前会转发给前台 App 的事件有：
+     *   - EVENT_UI_TOUCH_DOWN / MOVE / UP（载荷 ui_touch_payload_t，屏幕坐标）
+     *   - EVENT_KEY_BOOT_DOWN / UP / LONG
+     *   - EVENT_UI_SWIPE_DOWN / SWIPE_UP
+     * 返回哪些值：
+     *   - true: 本 App 已处理该事件，AppManager 不再做默认处理
+     *   - false: 未处理，交给 AppManager 的默认路由（见 AppManager.h）
+     * @note 本回调在 event_bus 的同步分发中执行，处于 AppManager 的调用栈上。
+     *       因此**不要在这里直接 switchToApp() 销毁自己**，用
+     *       AppManager::getInstance().requestSwitchTo() 延迟到本帧末尾生效。
      */
-    virtual void onEvent(const event_message_t *event_msg) = 0;
+    virtual bool onEvent(const event_message_t *event_msg) = 0;
 
     /**
      * @brief 销毁应用并释放所有资源

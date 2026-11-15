@@ -27,6 +27,9 @@ extern "C" {
 #define EVENT_RTC_TICK                  0x0030  /**< RTC 硬件秒/分 Tick 更新事件 */
 #define EVENT_UI_SWIPE_DOWN             0x0040  /**< 从屏幕顶部下拉手势（无载荷） */
 #define EVENT_UI_SWIPE_UP               0x0041  /**< 从屏幕底部上滑手势（无载荷） */
+#define EVENT_UI_TOUCH_DOWN             0x0042  /**< 手指按下（载荷 ui_touch_payload_t） */
+#define EVENT_UI_TOUCH_MOVE             0x0043  /**< 手指移动（载荷 ui_touch_payload_t，坐标有变化才发） */
+#define EVENT_UI_TOUCH_UP               0x0044  /**< 手指抬起（载荷 ui_touch_payload_t，坐标为抬起点） */
 #define EVENT_SECURITY_PROMPT_SHOWN     0x0100  /**< 安全确认弹窗已真正显示（无载荷） */
 #define EVENT_SECURITY_PROMPT_HIDDEN    0x0101  /**< 安全确认弹窗已关闭（无载荷） */
 #define EVENT_NOTIFICATION_POSTED       0x0200  /**< 全局系统通知发布事件 */

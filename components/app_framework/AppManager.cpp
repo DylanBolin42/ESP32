@@ -1,10 +1,11 @@
 /**
  * @file AppManager.cpp
- * @brief AppManager 实现桩
+ * @brief 应用程序生命周期与全局事件路由实现
  */
 
 #include "AppManager.h"
 #include "esp_log.h"
+#include <cstring>
 
 static const char *TAG = "APP_MANAGER";
 
@@ -12,38 +13,112 @@ namespace AppFramework {
 
 esp_err_t AppManager::registerApp(std::shared_ptr<App> app) {
     if (!app) return ESP_ERR_INVALID_ARG;
+
+    /* 同名注册会让 switchToApp() 的语义变成"切到第一个匹配的"，而菜单里
+       会出现两个一样的条目。宁可拒绝，也不制造这种含糊。 */
+    for (const auto &existing : m_apps) {
+        if (strcmp(existing->getName(), app->getName()) == 0) {
+            ESP_LOGE(TAG, "App 名称重复，拒绝注册: %s", app->getName());
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+
     m_apps.push_back(app);
-    ESP_LOGI(TAG, "App 已注册（桩）: %s", app->getName());
+    ESP_LOGI(TAG, "App 已注册: %s", app->getName());
+    return ESP_OK;
+}
+
+esp_err_t AppManager::beginEventRouting() {
+    if (m_routing_started) {
+        return ESP_OK;
+    }
+
+    static const uint32_t routed_events[] = {
+        EVENT_UI_TOUCH_DOWN,
+        EVENT_UI_TOUCH_MOVE,
+        EVENT_UI_TOUCH_UP,
+        EVENT_KEY_BOOT_DOWN,
+        EVENT_KEY_BOOT_UP,
+        EVENT_KEY_BOOT_LONG,
+        EVENT_UI_SWIPE_DOWN,
+        EVENT_UI_SWIPE_UP,
+    };
+
+    for (uint32_t event_id : routed_events) {
+        esp_err_t err = event_bus_subscribe(event_id, onGlobalEvent, nullptr);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "订阅事件 0x%04X 失败: %s",
+                     (unsigned)event_id, esp_err_to_name(err));
+            return err;
+        }
+    }
+
+    m_routing_started = true;
+
+    /* 默认界面是时钟主页；把它挂成挂起切换，等第一次 update() 执行。 */
+    if (findApp(AppNames::HOME) != nullptr) {
+        m_pending_app = AppNames::HOME;
+    } else {
+        ESP_LOGW(TAG, "未注册名为 \"%s\" 的 App——开机不会有默认界面",
+                 AppNames::HOME);
+    }
+
+    ESP_LOGI(TAG, "全局事件路由已启动（触摸 / BOOT / 手势）");
     return ESP_OK;
 }
 
 esp_err_t AppManager::switchToApp(const std::string &app_name) {
-    for (auto &app : m_apps) {
-        if (app_name != app->getName()) {
-            continue;
-        }
-        if (m_active_app == app) {
-            return ESP_OK;   /* 已经在前台，不重复 destroy/init */
-        }
-        if (m_active_app) {
-            m_active_app->destroy();
-            m_active_app->m_state = AppState::DESTROYED;
-        }
-        m_active_app = app;
-        esp_err_t err = m_active_app->init();
-        if (err != ESP_OK) {
-            /* 画布或资源申请失败：不要留一个半初始化的 App 在前台。 */
-            ESP_LOGE(TAG, "App 初始化失败: %s (%s)", app_name.c_str(), esp_err_to_name(err));
-            m_active_app->m_state = AppState::UNINITIALIZED;
-            m_active_app.reset();
-            return err;
-        }
-        m_active_app->m_state = AppState::RUNNING;
-        ESP_LOGI(TAG, "已切换到 App: %s", app_name.c_str());
-        return ESP_OK;
+    std::shared_ptr<App> target = findApp(app_name);
+    if (!target) {
+        ESP_LOGE(TAG, "未找到 App: %s", app_name.c_str());
+        return ESP_ERR_NOT_FOUND;
     }
-    ESP_LOGE(TAG, "未找到 App: %s", app_name.c_str());
-    return ESP_ERR_NOT_FOUND;
+    if (m_active_app == target) {
+        return ESP_OK;   /* 已经在前台，不重复 destroy/init */
+    }
+
+    if (m_active_app) {
+        m_active_app->destroy();
+        m_active_app->m_state = AppState::DESTROYED;
+        m_active_app.reset();
+    }
+
+    esp_err_t err = target->init();
+    if (err != ESP_OK) {
+        /* 画布或资源申请失败：不要留一个半初始化的 App 在前台。 */
+        ESP_LOGE(TAG, "App 初始化失败: %s (%s)", app_name.c_str(), esp_err_to_name(err));
+        target->m_state = AppState::UNINITIALIZED;
+        return err;
+    }
+
+    target->m_state = AppState::RUNNING;
+    m_active_app = target;
+    ESP_LOGI(TAG, "已切换到 App: %s", app_name.c_str());
+    return ESP_OK;
+}
+
+void AppManager::requestSwitchTo(const std::string &app_name) {
+    if (findApp(app_name) == nullptr) {
+        ESP_LOGW(TAG, "请求切换到未注册的 App，已忽略: %s", app_name.c_str());
+        return;
+    }
+    if (m_active_app && app_name == m_active_app->getName() && m_pending_app.empty()) {
+        return;   /* 已经在前台且没有别的挂起切换，避免无意义的 destroy/init */
+    }
+    m_pending_app = app_name;
+}
+
+std::shared_ptr<App> AppManager::findApp(const std::string &app_name) const {
+    for (const auto &app : m_apps) {
+        if (app_name == app->getName()) {
+            return app;
+        }
+    }
+    return nullptr;
+}
+
+std::string AppManager::activeAppName() const {
+    return m_active_app ? std::string(m_active_app->getName()) : std::string();
 }
 
 esp_err_t AppManager::pauseCurrentApp() {
@@ -62,10 +137,77 @@ esp_err_t AppManager::resumeCurrentApp() {
     return ESP_OK;
 }
 
+void AppManager::applyPendingSwitch() {
+    if (m_pending_app.empty()) {
+        return;
+    }
+    /* 先取出来再切换：switchToApp() 失败时不要在下一帧无限重试同一次切换，
+       否则一个画布申请失败的 App 会让主循环持续打日志。 */
+    std::string target = m_pending_app;
+    m_pending_app.clear();
+    esp_err_t err = switchToApp(target);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "挂起的应用切换失败: %s", target.c_str());
+    }
+}
+
 void AppManager::update() {
+    applyPendingSwitch();
+
     if (m_active_app && m_active_app->getState() == AppState::RUNNING) {
         m_active_app->update();
         m_active_app->draw();
+    }
+}
+
+void AppManager::onGlobalEvent(const event_message_t *event_msg, void *user_ctx) {
+    (void)user_ctx;
+    getInstance().handleGlobalEvent(event_msg);
+}
+
+void AppManager::handleGlobalEvent(const event_message_t *event_msg) {
+    if (event_msg == nullptr) {
+        return;
+    }
+
+    /* 1. 前台 App 优先。它说"我处理了"，就不再走默认路由。 */
+    if (m_active_app && m_active_app->getState() == AppState::RUNNING) {
+        if (m_active_app->onEvent(event_msg)) {
+            return;
+        }
+    }
+
+    /* 2. 默认导航路由。只认三个约定名称，不 include 任何具体 App 的头文件；
+       目标没注册时 requestSwitchTo() 只打一条警告。 */
+    const std::string active = activeAppName();
+
+    switch (event_msg->event_id) {
+        case EVENT_KEY_BOOT_DOWN:
+            /* 主页按 BOOT = 打开应用菜单；别的界面按 BOOT = 回主页。
+               计时器、音乐这类要用 BOOT 做暂停/计次的 App 会在第 1 步消费掉它。 */
+            if (active == AppNames::HOME) {
+                requestSwitchTo(AppNames::MENU);
+            } else {
+                requestSwitchTo(AppNames::HOME);
+            }
+            break;
+
+        case EVENT_UI_SWIPE_DOWN:
+            /* 从顶部下拉 = 控制中心。控制中心自己消费该手势时可以借此关闭。 */
+            if (active != AppNames::CONTROL) {
+                requestSwitchTo(AppNames::CONTROL);
+            }
+            break;
+
+        case EVENT_UI_SWIPE_UP:
+            if (active != AppNames::HOME) {
+                requestSwitchTo(AppNames::HOME);
+            }
+            break;
+
+        default:
+            /* 触摸点事件没有默认语义：App 不消费就什么也不发生。 */
+            break;
     }
 }
 
