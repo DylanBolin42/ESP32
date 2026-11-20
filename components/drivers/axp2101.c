@@ -37,20 +37,41 @@ static i2c_master_dev_handle_t s_dev;
 static bool                    s_ready;
 
 /**
+ * @brief 直接走一次 I2C，不检查 s_ready
+ *
+ * @details
+ * 传入参数：
+ *   - reg: [in] 寄存器地址
+ *   - val: [out] 读回的字节
+ * 做哪些处理：先写寄存器地址，再读一个字节。**只给 axp2101_init() 的探针用**：
+ *   初始化阶段 s_ready 还是 false，若走 axp2101_read_reg() 会立刻返回
+ *   ESP_ERR_INVALID_STATE、根本没碰总线，却把日志写成"0x34 无应答"——
+ *   实机验证时正是这样，把"探针没执行"错报成"芯片不存在"，并让 board_init()
+ *   直接失败、整个设备停在 app_main 之前。
+ * 返回哪些值：I2C 传输结果
+ */
+static esp_err_t axp2101_probe_read(uint8_t reg, uint8_t *val) {
+    return i2c_master_transmit_receive(s_dev, &reg, 1, val, 1, 100);
+}
+
+/**
  * @brief 读一个 PMIC 寄存器
  *
  * @details
  * 传入参数：
  *   - reg: [in] 寄存器地址
  *   - val: [out] 读回的字节
- * 做哪些处理：先写寄存器地址，再读一个字节。
- * 返回哪些值：I2C 传输结果
+ * 做哪些处理：先确认驱动已就绪，再走一次总线读。
+ * 返回哪些值：
+ *   - ESP_OK: 读取成功
+ *   - ESP_ERR_INVALID_STATE: 驱动尚未初始化成功
+ *   - 其它: I2C 传输错误
  */
 static esp_err_t axp2101_read_reg(uint8_t reg, uint8_t *val) {
     if (!s_ready) {
         return ESP_ERR_INVALID_STATE;
     }
-    return i2c_master_transmit_receive(s_dev, &reg, 1, val, 1, 100);
+    return axp2101_probe_read(reg, val);
 }
 
 esp_err_t axp2101_init(void) {
@@ -73,10 +94,16 @@ esp_err_t axp2101_init(void) {
                         TAG, "PMIC 挂载失败");
 
     uint8_t status1 = 0;
-    esp_err_t err = axp2101_read_reg(AXP2101_REG_STATUS1, &status1);
+    esp_err_t err = axp2101_probe_read(AXP2101_REG_STATUS1, &status1);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "读取 STATUS1 失败（0x%02X 无应答）: %s",
                  AXP2101_I2C_ADDR, esp_err_to_name(err));
+        /* 探针失败：把刚挂上的设备摘掉，避免留下一个"挂着但不响"的句柄。 */
+        esp_err_t rm_err = i2c_master_bus_rm_device(s_dev);
+        if (rm_err != ESP_OK) {
+            ESP_LOGW(TAG, "摘除 PMIC 设备句柄失败: %s", esp_err_to_name(rm_err));
+        }
+        s_dev = NULL;
         return ESP_ERR_NOT_FOUND;
     }
 
