@@ -17,6 +17,18 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 # CONFIG_ESP_CONSOLE_UART_DEFAULT is not set
 CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
 
+# ---- 主任务栈：加大到 12 KB ----
+#
+# IDF 默认只有 3584 字节，而本固件的 UI 全部跑在主任务上：ui_service_update()
+# 里是 LVGL 的 lv_timer_handler()，App 的 init()/update()/draw() 也在同一条栈上
+# 创建和更新控件（lv_label_create、字体、像素层刷新）。实机验证时 3584 字节在
+# 切到 home 界面、创建尘埃像素层之后直接 stack overflow，设备复位循环。
+#
+# 12 KB 是实测跑通整屏绘制与七个 App 切换的值（留了余量）；USB HID 变体此前
+# 单独把它设成 8192，正是同一个原因。放到基线里两个变体共用，避免再出现
+# "某种构建能跑、另一种一开机就复位"。
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=12288
+
 # ---- 分区表：改用自定义的 ----
 #
 # IDF 默认的单应用分区表里没有位置放"日志镜像"和"崩溃转储"，而这两样恰恰是

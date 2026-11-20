@@ -30,12 +30,11 @@ CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
 # （CDC 的默认值本来就是 n，这里不写 unset 行，免得将来改名后留下无效条目。）
 CONFIG_TINYUSB_HID_COUNT=1
 
-# ---- 主任务栈：加大 ----
+# ---- 主任务栈 ----
 #
-# IDF 默认只有 3584 字节，而 USB 协议栈的安装路径（usb_new_phy → 描述符配置 →
-# tusb_init）整条都跑在 app_main 上，其中光是 esp_tinyusb 那句 11 个参数的
-# ESP_LOGI 就要占不少栈。这套组合在 3.5KB 上是否安全没有把握，直接给足。
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# 不在这里覆盖：sdkconfig.defaults 已把它设为 12288（LVGL/App 绘制跑在主任务上
+# 实测需要），USB 协议栈安装路径（usb_new_phy → 描述符配置 → tusb_init）也在
+# 同一条栈上，前者已经覆盖后者。此处再写一个更小的值会把它覆盖回去。
 
 # ---- 把"卡死"变成"能取证的 panic" ----
 #
