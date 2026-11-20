@@ -168,8 +168,9 @@ bool MenuApp::onEvent(const event_message_t *event_msg) {
     auto &mgr = AppFramework::AppManager::getInstance();
 
     switch (event_msg->event_id) {
-        case EVENT_KEY_BOOT_DOWN:
-            /* 菜单里按 BOOT = 回主页，并消费事件，避免默认路由再切一次。 */
+        case EVENT_KEY_BOOT_UP:
+            /* 菜单里 BOOT 短按 = 回主页，并消费事件，避免默认路由再切一次。
+               用"松开"是为了不与长按（AppManager 用它回主界面）冲突。 */
             mgr.requestSwitchTo(AppFramework::AppNames::HOME);
             return true;
 

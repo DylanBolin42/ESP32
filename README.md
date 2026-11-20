@@ -3,7 +3,7 @@
 本工程是基于 **ESP-IDF** 的高可扩展、高模块化 ESP32-S3 固件架构项目，专门针对 **Waveshare ESP32-S3-Touch-AMOLED-1.8** 硬件平台设计。
 
 设备今天做两件事：一是 **FIDO2 / CTAP2.1 passkey 认证器**（USB HID，屏上确认用户到场），
-二是 **桌面终端**——时钟主页（含重力尘埃动画）、应用菜单、下拉控制中心（亮度/音量/电量）、
+二是 **桌面终端**——时钟主页、应用菜单、下拉控制中心（亮度/音量/电量）、
 倒计时/秒表/闹钟、microSD 音乐播放器（MP3 播放，M4A 仅解析元数据）。
 
 ---
@@ -17,7 +17,7 @@
 * **电源管理 (PMIC)**: AXP2101 (I2C `0x34`)
 * **外部 RTC**: PCF85063 (I2C `0x51`)
 * **音频 Codec**: ES8311 (I2C `0x18` + I2S)
-* **六轴 IMU**: QMI8658 (I2C `0x6B`, 暂未接入)
+* **六轴 IMU**: QMI8658 (I2C `0x6B`)，已接入 HAL 与 `ImuService`，当前没有前台 App 消费
 
 ### 引脚映射表 (Pinout Table)
 
@@ -216,13 +216,18 @@ LVGL **9.6** 由 IDF 组件管理器引入（`components/services/idf_component.
 
 | App（注册名） | 作用 | 依赖服务 |
 | :--- | :--- | :--- |
-| `home` | 时钟主页：RTC 时间、触摸设时、IMU 重力驱动的尘埃动画 | `RTCService`、`ImuService` |
+| `home` | 时钟主页：RTC 时间、触摸设时 | `RTCService` |
 | `menu` | 按注册表自动枚举应用，两列网格切换 | `AppManager` |
 | `control` | 顶部下拉进入：亮度/音量滑条、电池百分比 | `DeviceService`、`BatteryService` |
-| `countdown` | 倒计时，BOOT 开始/暂停 | `TimerService` |
-| `stopwatch` | 秒表与计次，BOOT 开始/计次/继续 | `TimerService` |
+| `countdown` | 倒计时，BOOT 短按开始/暂停 | `TimerService` |
+| `stopwatch` | 秒表与计次，BOOT 短按开始/计次/继续 | `TimerService` |
 | `alarm` | 4 个闹钟，按 RTC 触发并响铃 | `TimerService` |
 | `music` | SD 卡曲库、筛选、播放控制 | `MusicService` |
+
+导航总则：**BOOT 短按由前台 App 用**（开始/暂停/计次/播放暂停），**BOOT 长按
+（800 ms）在任何界面都回主界面**，上滑手势同样回主界面。这条逃逸路径是实机
+验证时补的：倒计时这类界面会把 BOOT 短按全部消费掉，没有它就只能重启设备。
+主页上短按 BOOT 打开应用菜单；控制中心里短按 BOOT 关闭面板。
 
 几个必须知道的实现约定：
 

@@ -5,7 +5,7 @@
 
 ## 目标与非目标
 
-**做**：时钟（掉电保持）、带重力尘埃的时钟主界面、应用菜单、倒计时/秒表/闹钟、
+**做**：时钟（掉电保持）、时钟主界面、应用菜单、倒计时/秒表/闹钟、
 下拉控制中心（亮度/音量/电量）、microSD 音乐播放器（MP3 播放、M4A 元数据解析）。
 
 **不做**（本次明确排除，不要顺手加）：
@@ -28,10 +28,15 @@
 
   | 事件 | 前台 App 未消费时的默认动作 |
   | :--- | :--- |
-  | `EVENT_KEY_BOOT_DOWN` | 在 `home` → 切到 `menu`；在别处 → 切到 `home` |
+  | `EVENT_KEY_BOOT_UP`（短按） | 在 `home` → 切到 `menu`；在别处 → 切到 `home` |
+  | `EVENT_KEY_BOOT_LONG`（≥800 ms） | 不在 `home` → 切到 `home`，并吞掉随后的 `BOOT_UP` |
   | `EVENT_UI_SWIPE_DOWN` | 不在 `control` → 切到 `control`（控制中心） |
   | `EVENT_UI_SWIPE_UP` | 不在 `home` → 切到 `home` |
   | `EVENT_UI_TOUCH_*` | 什么也不做 |
+
+  BOOT 的 App 语义绑在**松开**而不是按下，长按是全局的「回主界面」。
+  这条逃逸路径来自实机验证：倒计时把 BOOT 短按全部消费掉之后，用户没有任何
+  办法离开该界面，只能断电。上滑手势是第二条退路。
 
   路由只按**名称约定**查已注册的 App（`home` / `menu` / `control`），
   `AppManager` 不 include 任何具体 App 的头文件。名称未注册时只打一条警告。
@@ -65,20 +70,20 @@ App 通过 `components/services/include/services/ui_draw.h` 画界面，永远�
 
 - 静态内容在 `init()` 里建一次；状态变化时 `ui_draw_reset()` 后整体重建。
 - 每帧都变的数字用 `ui_draw_text_update()` 就地改文本，不重建。
-- 尘埃这类逐像素动画：建一块全屏像素层，每帧写 RGB565 缓冲区后
-  `ui_draw_layer_flush()`。粒子数目标 80–150，整帧预算按 50 fps 算。
+- 逐像素动画（如图像、渐变背景）：建一块全屏像素层，写 RGB565 缓冲区后
+  `ui_draw_layer_flush()`；像素层在 PSRAM，不占内部 RAM。
 - `App::update()` / `draw()` 每帧都被调用，**不要在里面无条件创建对象**。
 
 所有原语只能在主任务调用（`ui_service_update()` → `AppManager::update()` 路径）。
 
-### 尘埃的物理
+### 关于重力尘埃（已移除）
 
-- 重力向量取 IMU 加速度在屏幕平面上的投影（`imu_hal_read()`，单位 m/s²），
-  低通滤波；IMU 不可用时退化为固定向下。
-- 粒子受重力加速、有阻尼与轻微横向漂移；撞到屏幕四边中的「物理下边」后
-  在对面重新生成。
-- 粒子是**软光斑**（中心亮、边缘衰减），用整数运算叠加到像素层，
-  不用几十个 LVGL 对象——那会同时吃掉对象数与渲染时间。
+时钟主页最初实现过一层重力尘埃动画（IMU 投影驱动、软光斑叠加、全屏像素层）。
+实机验收时确认该效果不需要，2026-11-20 已连同 `HomeApp` 里的像素层、粒子状态
+与 `ImuService` 依赖一起删除，主页恢复为纯黑背景 + 居中时钟。
+
+`ui_draw_create_layer()` 与 `ImuService` 都保留：前者仍是 App 做逐像素效果的
+唯一通道，后者是 HAL 层的真实能力，只是目前没有前台 App 消费它。
 
 ## 音乐
 
@@ -120,7 +125,7 @@ App 通过 `components/services/include/services/ui_draw.h` 画界面，永远�
 
 1. `feat/foundation-hal-and-ui` —— 引脚、RTC/IMU/音频/PMIC/SD 真驱动、绘制原语、
    输入与事件路由、设置。（已完成）
-2. `feat/clock-home` —— 时钟、尘埃、主界面、菜单、设时。
+2. `feat/clock-home` —— 时钟、主界面、菜单、设时（尘埃动画后来移除）。
 3. `feat/control-center` —— 下拉面板、亮度/音量/电量。
 4. `feat/timers` —— 倒计时、秒表、闹钟（共用计时引擎）。
 5. `feat/audio-player` —— SD 索引、MP3 播放、M4A 元数据、播放器 UI。

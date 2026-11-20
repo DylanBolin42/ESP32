@@ -749,7 +749,7 @@ void MusicApp::build_player()
     }
 
     add_center_text(m_canvas, P_HINT_Y, UI_FONT_SMALL, COLOR_MUTED,
-                    "BOOT: play / pause");
+                    "BOOT: play/pause · hold 1s: back");
 }
 
 /* ========================================================================= */
@@ -867,9 +867,10 @@ bool MusicApp::onEvent(const event_message_t *event_msg)
             }
             return false;
 
-        case EVENT_KEY_BOOT_DOWN:
-            /* 音乐 App 在前台时 BOOT 是播放/暂停，必须消费，
-               否则 AppManager 会把它当成“打开菜单/回主页”。 */
+        case EVENT_KEY_BOOT_UP:
+            /* 音乐 App 在前台时 BOOT 短按是播放/暂停，必须消费，
+               否则 AppManager 会把它当成"打开菜单/回主页"。
+               长按（800 ms）不经过这里：AppManager 先用它回主界面。 */
             toggle_play_pause();
             return true;
 

@@ -87,7 +87,7 @@ esp_err_t CountdownApp::build_ui() {
                                          UI_ALIGN_CENTER, TimerUi::kColorMuted, "Ready");
     m_hint_label = TimerUi::make_label(m_canvas, center_x, CD_HINT_Y, UI_FONT_SMALL,
                                        UI_ALIGN_CENTER, TimerUi::kColorMuted,
-                                       "BOOT: start / pause");
+                                       "BOOT: start/pause · hold 1s: back");
 
     if (m_title == nullptr || m_time_label == nullptr || m_done_label == nullptr ||
         m_status_label == nullptr || m_hint_label == nullptr) {
@@ -254,7 +254,9 @@ bool CountdownApp::onEvent(const event_message_t *event_msg) {
             return true;
         }
 
-        case EVENT_KEY_BOOT_DOWN:
+        case EVENT_KEY_BOOT_UP:
+            /* 用"松开"而不是"按下"：按住 800 ms 由 AppManager 当作"回主界面"，
+               否则长按会在离开界面前先悄悄切换一次开始/暂停。 */
             toggle_start_pause();
             return true;
 

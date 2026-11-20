@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ESP-IDF firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.8** desktop terminal (ESP32-S3R8, 8 MB PSRAM, 16 MB flash, 368×448 AMOLED with a **CO5300** controller, FT3168 touch behind a TCA9554 IO expander, AXP2101 PMIC, PCF85063 RTC, ES8311 codec).
 
-What the device actually does today: it is a **FIDO2 / CTAP2.1 passkey authenticator** over USB HID (`components/ctap2/`, wired to the board by `main/ctap2_glue.c`), with a touchscreen UI that shows the relying party and asks for user presence (`components/services/ui_prompt.c`), **plus a desktop-terminal app layer** driven by `AppManager`: a clock home screen with an IMU-driven dust animation, an app menu, a pull-down control center (brightness / volume / battery), countdown / stopwatch / alarms, and an SD-card music player (MP3 playback, M4A metadata only). The clock home screen (`"home"`) is the default foreground app.
+What the device actually does today: it is a **FIDO2 / CTAP2.1 passkey authenticator** over USB HID (`components/ctap2/`, wired to the board by `main/ctap2_glue.c`), with a touchscreen UI that shows the relying party and asks for user presence (`components/services/ui_prompt.c`), **plus a desktop-terminal app layer** driven by `AppManager`: a clock home screen, an app menu, a pull-down control center (brightness / volume / battery), countdown / stopwatch / alarms, and an SD-card music player (MP3 playback, M4A metadata only). The clock home screen (`"home"`) is the default foreground app.
 
 The authenticator path is unchanged by that app layer: while a security prompt is on screen, `ui_input` and `ButtonService` stop publishing events so touch and BOOT belong to CTAP2.
 
@@ -125,9 +125,12 @@ Rendering is **partial render into two 40-line PSRAM buffers, then one full-scre
 
 | Event | Default action |
 | :--- | :--- |
-| `EVENT_KEY_BOOT_DOWN` | in `home` → switch to `menu`; anywhere else → switch to `home` |
+| `EVENT_KEY_BOOT_UP` (short press) | in `home` → switch to `menu`; anywhere else → switch to `home` |
+| `EVENT_KEY_BOOT_LONG` (≥ 800 ms) | not in `home` → switch to `home`, and swallow the following `BOOT_UP` |
 | `EVENT_UI_SWIPE_DOWN` | not in `control` → switch to `control` |
 | `EVENT_UI_SWIPE_UP` | not in `home` → switch to `home` |
+
+BOOT's app-level meaning is bound to **release**, not press: long-press is the global "back to home" escape hatch. That exists because apps like `countdown` consume every BOOT press for start/pause, and without it there is no way out of such a screen — found during on-device verification, not by reading the code.
 
 The names live in `namespace AppNames` (`home` / `menu` / `control`); the manager never includes a concrete app's header. An app must call `AppManager::requestSwitchTo()` from its own event callback — calling `switchToApp()` there would destroy the app while its own call stack is still on it.
 

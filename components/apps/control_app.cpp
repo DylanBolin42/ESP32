@@ -572,8 +572,9 @@ bool ControlApp::onEvent(const event_message_t *event_msg) {
         }
 
         case EVENT_UI_SWIPE_DOWN:
-        case EVENT_KEY_BOOT_DOWN:
-            /* 再下拉一次或按 BOOT 都关闭面板。消费事件，避免默认路由再切一次。 */
+        case EVENT_KEY_BOOT_UP:
+            /* 再下拉一次或短按 BOOT 都关闭面板。消费事件，避免默认路由再切一次。
+               用"松开"是为了不与长按（AppManager 用它回主界面）冲突。 */
             AppFramework::AppManager::getInstance()
                 .requestSwitchTo(AppFramework::AppNames::HOME);
             return true;

@@ -267,7 +267,8 @@ bool StopwatchApp::onEvent(const event_message_t *event_msg) {
             return true;
         }
 
-        case EVENT_KEY_BOOT_DOWN: {
+        case EVENT_KEY_BOOT_UP: {
+            /* 用"松开"：按住 800 ms 由 AppManager 当作"回主界面"。 */
             esp_err_t err = ESP_OK;
             switch (timer_service_stopwatch_get_state()) {
                 case TIMER_RUN_STATE_IDLE:

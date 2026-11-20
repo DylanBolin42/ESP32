@@ -170,6 +170,25 @@ void AppManager::handleGlobalEvent(const event_message_t *event_msg) {
         return;
     }
 
+    /* 0. BOOT 长按独立于前台 App 处理：它是全局的"回到主界面"。
+       短按由各 App 拿去做开始/暂停/计次，若没有这条逃逸路径，进了倒计时这类
+       把 BOOT 全部消费掉的界面就没有鼠标、没有返回键可用——这正是实机验证时
+       暴露的问题。长按处理完，紧跟的那次 BOOT_UP 必须被吞掉，否则会在主页上
+       又被当成一次短按打开菜单。 */
+    if (event_msg->event_id == EVENT_KEY_BOOT_UP && m_boot_long_consumed) {
+        m_boot_long_consumed = false;
+        return;
+    }
+    if (event_msg->event_id == EVENT_KEY_BOOT_LONG) {
+        m_boot_long_consumed = true;
+        const std::string active = activeAppName();
+        if (active != AppNames::HOME) {
+            ESP_LOGI(TAG, "BOOT 长按：回到主界面");
+            requestSwitchTo(AppNames::HOME);
+        }
+        return;
+    }
+
     /* 1. 前台 App 优先。它说"我处理了"，就不再走默认路由。 */
     if (m_active_app && m_active_app->getState() == AppState::RUNNING) {
         if (m_active_app->onEvent(event_msg)) {
@@ -182,9 +201,10 @@ void AppManager::handleGlobalEvent(const event_message_t *event_msg) {
     const std::string active = activeAppName();
 
     switch (event_msg->event_id) {
-        case EVENT_KEY_BOOT_DOWN:
-            /* 主页按 BOOT = 打开应用菜单；别的界面按 BOOT = 回主页。
-               计时器、音乐这类要用 BOOT 做暂停/计次的 App 会在第 1 步消费掉它。 */
+        case EVENT_KEY_BOOT_UP:
+            /* 主页短按 = 打开应用菜单；别的界面短按 = 回主页。
+               用 BOOT 做暂停/计次的 App 会在第 1 步消费掉它。
+               导航放在"松开"而不是"按下"，是为了让长按不被误判成一次短按。 */
             if (active == AppNames::HOME) {
                 requestSwitchTo(AppNames::MENU);
             } else {
