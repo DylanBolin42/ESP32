@@ -134,3 +134,22 @@ CONFIG_FATFS_LFN_HEAP=y
 # 最长文件名长度。255 是 FAT 规范上限，也是该选项的默认值与取值范围上限；
 # 显式写出是为了让“支持最长文件名”这件事在配置里可查，而不是依赖默认值。
 CONFIG_FATFS_MAX_LFN=255
+
+# ---- FATFS 卷标 ----
+#
+# 必须打开。项目覆盖了 IDF 的 fatfs 组件并启用 exFAT（components/fatfs），而
+# ff.c 的 exFAT 目录遍历里有一行 `if (FF_USE_LABEL && vol)`：这是普通 C 表达式，
+# 不是 #if。该 bool 未设时 sdkconfig.h 根本不会定义 CONFIG_FATFS_USE_LABEL，
+# 于是 exFAT 一开就编译失败（'CONFIG_FATFS_USE_LABEL' undeclared）。
+# 上游默认 FF_FS_EXFAT=0，那条代码从不参与编译，所以是上游的潜在缺陷，
+# 不是本项目的写法问题。
+CONFIG_FATFS_USE_LABEL=y
+
+# ---- FATFS 文件名编码：UTF-8 ----
+#
+# 默认的 ANSI/OEM（代码页 437）会把非 ASCII 文件名换成 '?'。实机的 exFAT 卡上有
+# 中文目录名，扫描时得到 `/sdcard/.../周杰伦` → `/sdcard/.../?`，opendir 直接
+# 返回 EINVAL，整棵子树扫不到。UTF-8 让 VFS 把 UTF-16 长名转成 UTF-8，
+# 上层用普通 C 字符串就能访问这些路径。
+CONFIG_FATFS_API_ENCODING_UTF_8=y
+# CONFIG_FATFS_API_ENCODING_ANSI_OEM is not set
