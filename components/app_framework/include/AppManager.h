@@ -30,6 +30,7 @@ namespace AppNames {
 inline constexpr const char *HOME    = "home";     /**< 时钟/主界面 */
 inline constexpr const char *MENU    = "menu";     /**< 应用菜单 */
 inline constexpr const char *CONTROL = "control";  /**< 下拉控制中心 */
+inline constexpr const char *RING    = "ring";     /**< 闹钟响铃覆盖界面（不是菜单入口） */
 }  // namespace AppNames
 
 class AppManager {
@@ -167,8 +168,24 @@ private:
     /** event_bus 的 C 回调入口，转调 handleGlobalEvent() */
     static void onGlobalEvent(const event_message_t *event_msg, void *user_ctx);
 
+    /** event_bus 的闹钟事件回调入口，转调 handleTimerAlarmEvent() */
+    static void onTimerAlarmEvent(const event_message_t *event_msg, void *user_ctx);
+
     /** 把事件交给前台 App；未被消费则执行默认导航路由 */
     void handleGlobalEvent(const event_message_t *event_msg);
+
+    /**
+     * @brief 处理闹钟触发/关闭：强制弹出或退出响铃界面
+     *
+     * @details
+     * FIRED：若当前不是 ring，记住当前 App 名并 requestSwitchTo("ring")；
+     * DISMISSED：若当前是 ring，切回记住的 App（没有记录就回 home）。
+     *
+     * 事件可能由 TimerService 的周期任务发布，而 requestSwitchTo() 只写一个
+     * 目标名称，真正的 switchToApp() 发生在下一帧 update()。这与现有 BOOT
+     * 事件的处理方式一致，也保证不会在别人的调用栈上销毁 App。
+     */
+    void handleTimerAlarmEvent(const event_message_t *event_msg);
 
     /** 执行 requestSwitchTo() 挂起的切换 */
     void applyPendingSwitch();
@@ -176,6 +193,15 @@ private:
     std::vector<std::shared_ptr<App>> m_apps;
     std::shared_ptr<App> m_active_app{nullptr};
     std::string m_pending_app;          /**< 空串表示没有挂起的切换 */
+    /**
+     * 闹钟响铃前的前台 App 名称。
+     *
+     * @details
+     * 收到 EVENT_TIMER_ALARM_FIRED 时记下当前界面，DISMISSED 后切回去。
+     * 空串表示"响铃前没有前台界面"或"已经恢复过"，此时回 home。
+     * 闹钟在响铃界面再次触发时不会覆盖它。
+     */
+    std::string m_ring_return_app;
     bool m_routing_started{false};
     /**
      * 本次 BOOT 按压已经被长按处理（长按 = 回主界面）。
