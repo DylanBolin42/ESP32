@@ -75,6 +75,34 @@ CONFIG_LV_FONT_MONTSERRAT_48=y
 # 把周期降到 16 ms，让渲染不要成为额外限制。
 CONFIG_LV_DEF_REFR_PERIOD=16
 
+# ---- 蓝牙：NimBLE central ----
+#
+# 控制中心需要一个能被用户直接操作的蓝牙开关：扫描附近 BLE 设备、连接一台、
+# 显示连接状态。只需要 central/observer 角色，因此选 NimBLE（BLE-only，
+# 比 Bluedroid 省一大截 RAM 与 flash），并把 peripheral/broadcaster 关掉——
+# 本机不广播、也不提供 GATT 服务。
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+# 只做发起方：扫描（observer）与连接（central）。两个角色都显式写出，
+# 不依赖 Kconfig 的默认值，避免将来默认值变化后功能悄悄消失。
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
+# 不广播、不接受连接：少编译一套 GATT server / 广播路径。
+# CONFIG_BT_NIMBLE_ROLE_PERIPHERAL is not set
+# CONFIG_BT_NIMBLE_ROLE_BROADCASTER is not set
+#
+# 本机同时只服务一条 BLE 连接（控制中心只展示一台已连设备），
+# 把连接数压到 1 可以少分配连接上下文。
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+#
+# 主机任务跑 NimBLE 的事件循环与我们的扫描/连接回调（含 ESP_LOG），
+# 4096 是 NimBLE 示例与实测都够用的栈深；再大只会多占内部 RAM。
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096
+#
+# 控制器活动数：一次扫描 + 一条连接 = 2。默认 6 会为用不到的实例
+# 预留约 828 字节/个的内部 RAM，这里按实际需要收紧。
+CONFIG_BT_CTRL_BLE_MAX_ACT=2
+
 # ---- 编译优化 ----
 #
 # 默认 -Os 偏重体积。整屏软件渲染是 CPU 密集的，改用 -O2。
