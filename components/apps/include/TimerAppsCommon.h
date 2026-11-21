@@ -24,6 +24,7 @@
 #include "esp_log.h"
 
 #include "services/UIService.h"
+#include "services/MusicService.h"
 #include "services/ui_draw.h"
 #include "services/ui_events.h"
 
@@ -307,6 +308,81 @@ static inline void format_stopwatch(uint32_t elapsed_ms, char *out, size_t cap) 
  */
 static inline void format_alarm_time(uint8_t hours, uint8_t minutes, char *out, size_t cap) {
     snprintf(out, cap, "%02u:%02u", (unsigned)hours, (unsigned)minutes);
+}
+
+/**
+ * @brief 把字符串安全地拷进定长缓冲（超长截断并保证 NUL 结尾）
+ *
+ * @details
+ * 传入参数：
+ *   - out: [out] 目标缓冲
+ *   - cap: [in] 缓冲字节数
+ *   - src: [in] 源字符串，可为 NULL
+ * 做哪些处理：最多拷贝 cap-1 字节；不用 snprintf，避免 GCC 的格式截断告警。
+ * 返回哪些值：无
+ */
+static inline void copy_fit(char *out, size_t cap, const char *src) {
+    if (out == nullptr || cap == 0) {
+        return;
+    }
+    if (src == nullptr) {
+        src = "";
+    }
+    size_t n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    memcpy(out, src, n);
+    out[n] = '\0';
+}
+
+/**
+ * @brief 取铃声在界面上的显示名
+ *
+ * @details
+ * 传入参数：
+ *   - path: [in] 闹钟里保存的铃声完整路径；空串表示默认铃声
+ *   - out: [out] 显示名输出缓冲
+ *   - cap: [in] 缓冲字节数
+ * 做哪些处理：
+ *   1. 空路径直接显示 "Default"；
+ *   2. 先按路径在曲库索引里找元数据标题（找不到时返回错误，不阻塞界面）；
+ *   3. 索引里没有（未插卡、尚未扫描完、文件被移动）就退化为"文件名去扩展名"。
+ * 返回哪些值：无
+ * @note 只在配置变化时调用（不是每帧路径）。曲库最多 2000 条，按路径做一次
+ *       线性比较的开销可以接受。
+ */
+static inline void ringtone_display_name(const char *path, char *out, size_t cap) {
+    if (out == nullptr || cap == 0) {
+        return;
+    }
+    if (path == nullptr || path[0] == '\0') {
+        copy_fit(out, cap, "Default");
+        return;
+    }
+
+    char title[MUSIC_FIELD_MAX];
+    if (music_service_get_title_by_path(path, title, sizeof(title)) == ESP_OK &&
+        title[0] != '\0') {
+        copy_fit(out, cap, title);
+        return;
+    }
+
+    const char *base = strrchr(path, '/');
+    base = (base != nullptr) ? (base + 1) : path;
+    size_t n = strlen(base);
+    const char *dot = strrchr(base, '.');
+    if (dot != nullptr && dot != base) {
+        n = (size_t)(dot - base);
+    }
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    memcpy(out, base, n);
+    out[n] = '\0';
+    if (out[0] == '\0') {
+        copy_fit(out, cap, "Default");
+    }
 }
 
 }  // namespace TimerUi

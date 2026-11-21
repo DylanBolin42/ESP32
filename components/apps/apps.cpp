@@ -21,6 +21,7 @@
 #include "HomeApp.h"
 #include "MenuApp.h"
 #include "MusicApp.h"
+#include "RingApp.h"
 #include "StopwatchApp.h"
 
 static const char *TAG = "APPS_INIT";
@@ -51,6 +52,9 @@ extern "C" esp_err_t apps_register_all(void) {
         std::make_shared<Apps::StopwatchApp>(),
         std::make_shared<Apps::AlarmApp>(),
         std::make_shared<Apps::MusicApp>(),
+        /* "ring" 不是用户入口：由 AppManager 在闹钟触发时强制切过去，
+           应用菜单按名称跳过它（见 menu_app.cpp）。 */
+        std::make_shared<Apps::RingApp>(),
     };
 
     for (const auto &app : apps) {

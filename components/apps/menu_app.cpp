@@ -121,9 +121,11 @@ esp_err_t MenuApp::init() {
         if (name == nullptr || name[0] == '\0') {
             continue;
         }
-        /* 跳过自己；控制中心由下拉手势打开，不属于应用菜单条目。 */
+        /* 跳过自己；控制中心由下拉手势打开，不属于应用菜单条目；
+           "ring" 是闹钟触发时的整屏覆盖界面，也不是用户可点的入口。 */
         if (strcmp(name, getName()) == 0 ||
-            strcmp(name, AppFramework::AppNames::CONTROL) == 0) {
+            strcmp(name, AppFramework::AppNames::CONTROL) == 0 ||
+            strcmp(name, AppFramework::AppNames::RING) == 0) {
             continue;
         }
 
