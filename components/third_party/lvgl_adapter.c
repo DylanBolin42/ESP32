@@ -18,6 +18,7 @@
 #include "board_config.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
 #include "esp_timer.h"
 #include "lvgl.h"
 #include <string.h>
@@ -147,6 +148,12 @@ esp_err_t lvgl_adapter_init(void) {
     lv_indev_set_type(s_indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(s_indev, touch_read_cb);
 
+    /* ESP32-S3 的 GPSPI 不能直接从 PSRAM 取数：spi_master 会为每笔事务在内部 RAM
+       里分配同样大小的临时 DMA 缓冲。这块空闲区间的大小就是刷屏能用的上限；
+       若它小于 amoled_panel 的单笔传输上限（32 KB），整屏刷新会返回
+       ESP_ERR_NO_MEM，屏幕一直黑。BLE 等会吃内部 RAM 的服务上线后要回看这行。 */
+    ESP_LOGI(TAG, "内部 DMA 最大空闲块 %u 字节", (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+
     ESP_LOGI(TAG, "LVGL 就绪（%dx%d，局部渲染 + 整屏传输，合成缓冲 %u 字节）",
              BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT, (unsigned)LVGL_FULL_BYTES);
     return ESP_OK;
@@ -170,6 +177,10 @@ void lvgl_adapter_tick(void) {
         };
         esp_err_t err = display_hal_flush(&full, (const uint16_t *)s_fb_full);
         if (err != ESP_OK) {
-            ESP_LOGE(TAG, "整屏传输失败: %s", esp_err_to_name(err));
-        }    }
+            ESP_LOGE(TAG, "整屏传输失败: %s（DMA 最大空闲块 %u 字节，源指针 DMA 可达=%d）",
+                     esp_err_to_name(err),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+                     (int)esp_ptr_dma_capable(s_fb_full));
+        }
+    }
 }

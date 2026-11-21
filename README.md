@@ -192,6 +192,12 @@ LVGL **9.6** 由 IDF 组件管理器引入（`components/services/idf_component.
 为什么不用局部窗口传输：本面板实测对任意小窗口的刷新会出毛边锯齿，整屏窗口稳定。
 代价是每帧一次 368×448×2 = 322 KB 的传输，80 MHz QSPI 下约 14.7 ms，实测约 50 fps。
 
+**单笔 SPI 事务上限 16 KB**（`amoled_panel.c` 的 `LCD_MAX_TRANSFER_BYTES`）。ESP32-S3 的
+GPSPI DMA 读不到 PSRAM，`spi_master` 会为每笔事务先在内部 RAM 里分配一块同样大小的临时
+DMA 缓冲再拷贝；整屏一次传完要求内部 RAM 有连续的 322 KB 空闲区间。启用 BLE 后实测内部
+DMA 最大空闲块只剩 31 KB，整屏单笔传输每帧都返回 `ESP_ERR_NO_MEM`（屏幕一直黑）。16 KB
+分块后由 esp_lcd 用多笔事务完成同一次整屏刷新（CS 保持有效），临时缓冲降到 16 KB。
+
 > **字体坑**：`lv_font_conv` 默认输出压缩格式，而 `LV_USE_FONT_COMPRESSED` 默认是关的，
 > 后果是字形被静默画成空白（不报错）。生成字体一律加 `--no-compress`。
 
