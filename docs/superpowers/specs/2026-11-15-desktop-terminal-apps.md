@@ -29,14 +29,15 @@
   | 事件 | 前台 App 未消费时的默认动作 |
   | :--- | :--- |
   | `EVENT_KEY_BOOT_UP`（短按） | 在 `home` → 切到 `menu`；在别处 → 切到 `home` |
-  | `EVENT_KEY_BOOT_LONG`（≥800 ms） | 不在 `home` → 切到 `home`，并吞掉随后的 `BOOT_UP` |
+  | `EVENT_KEY_BOOT_LONG`（≥800 ms） | 不在 `home` → 切到 `home`，并吞掉随后的 `BOOT_UP`；`ring` 响铃中忽略（响铃界面是模态的） |
   | `EVENT_UI_SWIPE_DOWN` | 不在 `control` → 切到 `control`（控制中心） |
-  | `EVENT_UI_SWIPE_UP` | 不在 `home` → 切到 `home` |
-  | `EVENT_UI_TOUCH_*` | 什么也不做 |
+  | `EVENT_UI_SWIPE_RIGHT` | 不在 `home` → 切到 `home`；带水平拖动的界面自己消费 |
+  | `EVENT_UI_TOUCH_LONG_PRESS` | 什么也不做（转发给前台 App，用于进入编辑） |
 
   BOOT 的 App 语义绑在**松开**而不是按下，长按是全局的「回主界面」。
   这条逃逸路径来自实机验证：倒计时把 BOOT 短按全部消费掉之后，用户没有任何
-  办法离开该界面，只能断电。上滑手势是第二条退路。
+  办法离开该界面，只能断电。右滑手势是第二条退路（原设计是上滑，因与滚轮和
+  列表的纵向拖动冲突改成了右滑）；所有「点击进入编辑」也统一改成长按 2 秒。
 
   路由只按**名称约定**查已注册的 App（`home` / `menu` / `control`），
   `AppManager` 不 include 任何具体 App 的头文件。名称未注册时只打一条警告。
@@ -106,10 +107,12 @@ App 通过 `components/services/include/services/ui_draw.h` 画界面，永远�
 | `EVENT_KEY_BOOT_UP` | `0x0012` | 无 |
 | `EVENT_KEY_BOOT_LONG` | `0x0013` | 无 |
 | `EVENT_UI_SWIPE_DOWN` | `0x0040` | 无 |
-| `EVENT_UI_SWIPE_UP` | `0x0041` | 无 |
+| `EVENT_UI_SWIPE_UP` | `0x0041` | 已停用（编号留空，改为 `0x0045` 右滑） |
 | `EVENT_UI_TOUCH_DOWN` | `0x0042` | `ui_touch_payload_t`（`services/ui_events.h`） |
 | `EVENT_UI_TOUCH_MOVE` | `0x0043` | 同上，坐标变化才发 |
 | `EVENT_UI_TOUCH_UP` | `0x0044` | 同上，坐标为抬起点 |
+| `EVENT_UI_SWIPE_RIGHT` | `0x0045` | 无（返回主界面） |
+| `EVENT_UI_TOUCH_LONG_PRESS` | `0x0046` | `ui_touch_payload_t`；发出后本次 `TOUCH_UP` 不再发 |
 
 职责边界：
 

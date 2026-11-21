@@ -229,6 +229,18 @@ public:
      */
     void set_selected(int index);
 
+    /**
+     * @brief 强制下一次 update() 重排一次
+     *
+     * @details
+     * 传入参数：无
+     * 做哪些处理：只置脏标志。条目数不变但某一行的文字/状态变了（蓝牙扫描
+     *            结果里 RSSI 与连接状态会原地更新）时用它，不必靠改条目数
+     *            触发重排。每帧调用也没问题——重排完后标志自动清掉。
+     * 返回哪些值：无
+     */
+    void invalidate();
+
     /** @brief 把某条目滚动到可见区域内 */
     void scroll_to_index(int index);
 

@@ -381,6 +381,10 @@ void UiScrollList::set_selected(int index) {
     m_dirty = true;
 }
 
+void UiScrollList::invalidate() {
+    m_dirty = true;
+}
+
 void UiScrollList::scroll_to_index(int index) {
     if (index < 0 || index >= m_count) {
         return;

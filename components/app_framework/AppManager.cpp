@@ -235,6 +235,13 @@ void AppManager::handleGlobalEvent(const event_message_t *event_msg) {
     if (event_msg->event_id == EVENT_KEY_BOOT_LONG) {
         m_boot_long_consumed = true;
         const std::string active = activeAppName();
+        if (active == AppNames::RING) {
+            /* 响铃界面是模态的：长按不回主界面。否则铃声还在响、界面已经
+               切走，用户既看不到也关不掉，只能等下一次闹钟事件。
+               关闭方式只有两个：Dismiss 按钮与短按 BOOT。 */
+            ESP_LOGI(TAG, "响铃中忽略 BOOT 长按（先关闭闹钟）");
+            return;
+        }
         if (active != AppNames::HOME) {
             ESP_LOGI(TAG, "BOOT 长按：回到主界面");
             requestSwitchTo(AppNames::HOME);

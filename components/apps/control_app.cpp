@@ -692,12 +692,9 @@ void ControlApp::refreshDevices(bool force) {
         m_list.set_count(static_cast<int>(count));
         m_list_count = static_cast<int>(count);
     } else if (count > 0) {
-        /* 条目数没变但内容变了（例如扫描响应补上了名称、RSSI 更新）。
-           UiScrollList 没有暴露 invalidate，set_count() 只在数量变化时置脏；
-           这里用 +1 / 回原值强制它重排一次。中间态不会被布局（同一帧内
-           两次调用之后才 update），滚动偏移也不会被改动。 */
-        m_list.set_count(static_cast<int>(count) + 1);
-        m_list.set_count(static_cast<int>(count));
+        /* 条目数没变但内容变了（例如扫描响应补上了名称、RSSI 更新）：
+           让控件下一帧重排一次可见行。 */
+        m_list.invalidate();
     }
 }
 
