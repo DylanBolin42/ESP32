@@ -56,8 +56,8 @@ extern "C" void app_main(void) {
     if (hal_init_all()      != ESP_OK) { ESP_LOGE(TAG, "HAL 初始化失败！");       return; }
     if (services_init_all() != ESP_OK) { ESP_LOGE(TAG, "服务层初始化失败！");  return; }
 
-    // 注册板载三款应用。注意三者目前都是桩：不绘制任何界面，
-    // 也不会被 switchToApp() 切到前台（详见 components/apps/）。
+    // 注册板载应用（时钟主页与应用菜单），并启动全局事件路由。
+    // 默认前台界面是 "home"，由 AppManager 在第一次 update() 时切换过去。
     apps_register_all();
 
     // 发布系统启动完成事件

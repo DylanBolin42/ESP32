@@ -8,8 +8,95 @@
 
 #include "es8311.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include <string.h>
 
 static const char *TAG = "AUDIO_HAL";
+
+/* ========================================================================= */
+/*                     音频通路租约（谁在用 codec）                           */
+/* ========================================================================= */
+
+/** 最多同时登记的使用方数量（当前是音乐播放器 + 闹钟响铃）。 */
+#define AUDIO_HAL_MAX_OWNERS    4
+/** owner 标识的最大长度（含结尾 NUL）。 */
+#define AUDIO_HAL_OWNER_MAX     16
+
+typedef struct {
+    char     owner[AUDIO_HAL_OWNER_MAX];
+    uint32_t refs;      /**< 该 owner 的引用计数；0 表示槽位空闲 */
+} audio_hal_owner_t;
+
+static audio_hal_owner_t s_owners[AUDIO_HAL_MAX_OWNERS];
+/** 当前 codec 实际打开的采样率；0 表示通路未打开。 */
+static uint32_t s_open_rate;
+/** 保护 s_owners / s_open_rate 的互斥量（音乐播放任务与闹钟任务并发访问）。 */
+static SemaphoreHandle_t s_lock;
+
+/**
+ * @brief 惰性创建互斥量
+ *
+ * @details
+ * 传入参数：无
+ * 做哪些处理：首次调用时创建递归安全（不递归）的互斥量；已创建直接返回。
+ * 返回哪些值：
+ *   - ESP_OK: 互斥量可用
+ *   - ESP_ERR_NO_MEM: 创建失败
+ */
+static esp_err_t ensure_lock(void)
+{
+    if (s_lock != NULL) {
+        return ESP_OK;
+    }
+    s_lock = xSemaphoreCreateMutex();
+    if (s_lock == NULL) {
+        ESP_LOGE(TAG, "创建音频租约互斥量失败");
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+/**
+ * @brief 统计当前持有的使用方个数（不含引用计数）
+ *
+ * @details
+ * 传入参数：无
+ * 做哪些处理：数出 refs > 0 的槽位数。调用方必须已持有 s_lock。
+ * 返回哪些值：使用方个数
+ */
+static int owner_count_locked(void)
+{
+    int n = 0;
+    for (int i = 0; i < AUDIO_HAL_MAX_OWNERS; i++) {
+        if (s_owners[i].refs > 0) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/**
+ * @brief 查找 owner 的登记槽位
+ *
+ * @details
+ * 传入参数：
+ *   - owner: [in] 使用方标识
+ * 做哪些处理：线性查找 refs > 0 且名称匹配的槽位。调用方必须已持有 s_lock。
+ * 返回哪些值：
+ *   - 非 NULL: 已登记的槽位
+ *   - NULL: 该 owner 尚未登记
+ */
+static audio_hal_owner_t *find_owner_locked(const char *owner)
+{
+    for (int i = 0; i < AUDIO_HAL_MAX_OWNERS; i++) {
+        if (s_owners[i].refs > 0 && strncmp(s_owners[i].owner, owner,
+                                            AUDIO_HAL_OWNER_MAX) == 0) {
+            return &s_owners[i];
+        }
+    }
+    return NULL;
+}
 
 /**
  * @brief 初始化音频硬件抽象层
@@ -44,25 +131,145 @@ esp_err_t audio_hal_init(void)
  *   - ESP_ERR_INVALID_ARG: 采样率为 0
  *   - 其它: 底层打开失败的错误码
  */
-esp_err_t audio_hal_open(uint32_t sample_rate)
+esp_err_t audio_hal_acquire(const char *owner, uint32_t sample_rate)
 {
-    return es8311_open(sample_rate);
+    if (owner == NULL || owner[0] == '\0' || sample_rate == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!es8311_is_ready()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = ensure_lock();
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+
+    audio_hal_owner_t *entry = find_owner_locked(owner);
+    const int holders = owner_count_locked();
+
+    if (entry != NULL) {
+        /* 同一使用方再次申请：采样率不同且它是唯一使用方时重开 codec；
+           还有别的使用方时不允许改采样率，否则会把别人正在播的流打断。 */
+        if (s_open_rate != sample_rate) {
+            if (holders > 1) {
+                xSemaphoreGive(s_lock);
+                ESP_LOGW(TAG, "%s 申请 %lu Hz 失败：通路正被其它使用方以 %lu Hz 占用",
+                         owner, (unsigned long)sample_rate, (unsigned long)s_open_rate);
+                return ESP_ERR_INVALID_STATE;
+            }
+            err = es8311_open(sample_rate);
+            if (err != ESP_OK) {
+                xSemaphoreGive(s_lock);
+                ESP_LOGE(TAG, "按 %lu Hz 重开 codec 失败: %s",
+                         (unsigned long)sample_rate, esp_err_to_name(err));
+                return err;
+            }
+            s_open_rate = sample_rate;
+        }
+        entry->refs++;
+        xSemaphoreGive(s_lock);
+        return ESP_OK;
+    }
+
+    if (s_open_rate == 0) {
+        err = es8311_open(sample_rate);
+        if (err != ESP_OK) {
+            xSemaphoreGive(s_lock);
+            ESP_LOGE(TAG, "打开 codec（%lu Hz）失败: %s",
+                     (unsigned long)sample_rate, esp_err_to_name(err));
+            return err;
+        }
+        s_open_rate = sample_rate;
+    } else if (s_open_rate != sample_rate) {
+        xSemaphoreGive(s_lock);
+        ESP_LOGW(TAG, "%s 申请 %lu Hz 被拒绝：通路正以 %lu Hz 打开",
+                 owner, (unsigned long)sample_rate, (unsigned long)s_open_rate);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    int slot = -1;
+    for (int i = 0; i < AUDIO_HAL_MAX_OWNERS; i++) {
+        if (s_owners[i].refs == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        /* 槽位满：把刚打开的通路还回去，避免留下没人负责的 codec。 */
+        if (owner_count_locked() == 0) {
+            esp_err_t cerr = es8311_close();
+            if (cerr != ESP_OK) {
+                ESP_LOGW(TAG, "回滚关闭 codec 失败: %s", esp_err_to_name(cerr));
+            }
+            s_open_rate = 0;
+        }
+        xSemaphoreGive(s_lock);
+        ESP_LOGE(TAG, "音频使用方已满（上限 %d），拒绝 %s", AUDIO_HAL_MAX_OWNERS, owner);
+        return ESP_ERR_NO_MEM;
+    }
+
+    strncpy(s_owners[slot].owner, owner, AUDIO_HAL_OWNER_MAX - 1);
+    s_owners[slot].owner[AUDIO_HAL_OWNER_MAX - 1] = '\0';
+    s_owners[slot].refs = 1;
+
+    xSemaphoreGive(s_lock);
+    ESP_LOGD(TAG, "%s 获得音频通路（%lu Hz）", owner, (unsigned long)sample_rate);
+    return ESP_OK;
 }
 
-/**
- * @brief 关闭音频播放/录音通路
- *
- * @details
- * 传入参数：无
- * 做哪些处理：转发给 ES8311 驱动关闭 codec 并停止 I2S 通道。
- * 返回哪些值：
- *   - ESP_OK: 关闭成功（或本来就未打开）
- *   - ESP_ERR_INVALID_STATE: 音频 HAL 尚未初始化
- *   - 其它: 底层关闭失败的错误码
- */
-esp_err_t audio_hal_close(void)
+esp_err_t audio_hal_release(const char *owner)
 {
-    return es8311_close();
+    if (owner == NULL || owner[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = ensure_lock();
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+
+    audio_hal_owner_t *entry = find_owner_locked(owner);
+    if (entry == NULL) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    entry->refs--;
+    if (entry->refs > 0) {
+        xSemaphoreGive(s_lock);
+        return ESP_OK;
+    }
+    entry->refs = 0;
+    entry->owner[0] = '\0';
+
+    /* 最后一个使用方退出才真正关闭 codec。 */
+    if (owner_count_locked() != 0) {
+        xSemaphoreGive(s_lock);
+        return ESP_OK;
+    }
+
+    err = es8311_close();
+    s_open_rate = 0;
+    xSemaphoreGive(s_lock);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "关闭 codec 失败: %s", esp_err_to_name(err));
+    }
+    ESP_LOGD(TAG, "%s 已归还音频通路", owner);
+    return err;
+}
+
+bool audio_hal_is_open(void)
+{
+    if (s_lock == NULL) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool open = (s_open_rate != 0);
+    xSemaphoreGive(s_lock);
+    return open;
 }
 
 /**

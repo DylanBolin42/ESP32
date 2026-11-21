@@ -177,6 +177,14 @@ private:
     std::shared_ptr<App> m_active_app{nullptr};
     std::string m_pending_app;          /**< 空串表示没有挂起的切换 */
     bool m_routing_started{false};
+    /**
+     * 本次 BOOT 按压已经被长按处理（长按 = 回主界面）。
+     *
+     * @details
+     * 长按会先发 EVENT_KEY_BOOT_LONG，松开时再发 EVENT_KEY_BOOT_UP。若不放这个
+     * 标记，长按回主界面之后那次"松开"会被当成一次短按，在主页上又把菜单打开。
+     */
+    bool m_boot_long_consumed{false};
 };
 
 } // namespace AppFramework

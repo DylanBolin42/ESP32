@@ -10,6 +10,8 @@
 #include "services/BatteryService.h"
 #include "services/RTCService.h"
 #include "services/ButtonService.h"
+#include "services/TimerService.h"
+#include "services/MusicService.h"
 #include "services/ui_input.h"
 #include "services/ui_prompt.h"
 #include "services/ui_draw.h"
@@ -212,9 +214,30 @@ esp_err_t battery_service_init(void) {
 }
 
 esp_err_t battery_service_get_info(uint8_t *percent, bool *is_charging) {
+    if (percent == NULL || is_charging == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* 先写安全默认值：读取失败时调用方不会拿到未初始化的栈内容。 */
+    *percent     = 0;
+    *is_charging = false;
+
+    /* 电量读取失败必须上报：没接电池时驱动返回 ESP_ERR_NOT_FOUND，
+       界面据此显示 "No battery"，而不是一个看似可信的 0%。
+       旧实现忽略错误码，会把"没电池"与"电量 0%"混为一谈。 */
+    esp_err_t err = battery_hal_get_percentage(percent);
+    if (err != ESP_OK) {
+        *percent = 0;
+        return err;
+    }
+
     bool usb_plugged = false;
-    battery_hal_get_percentage(percent);
-    battery_hal_get_status(is_charging, &usb_plugged);
+    err = battery_hal_get_status(is_charging, &usb_plugged);
+    if (err != ESP_OK) {
+        *is_charging = false;
+        return err;
+    }
+
     return ESP_OK;
 }
 
@@ -231,6 +254,14 @@ esp_err_t rtc_service_get_datetime(rtc_time_t *datetime) {
     return rtc_hal_get_time(datetime);
 }
 
+esp_err_t rtc_service_get_datetime_checked(rtc_time_t *datetime, bool *oscillator_stopped) {
+    return rtc_hal_get_time_checked(datetime, oscillator_stopped);
+}
+
+esp_err_t rtc_service_set_datetime(const rtc_time_t *datetime) {
+    return rtc_hal_set_time(datetime);
+}
+
 /* ========================================================================= */
 /*                      全系统 Service 统一初始化                            */
 /* ========================================================================= */
@@ -243,10 +274,41 @@ esp_err_t services_init_all(void) {
     if (battery_service_init()     != ESP_OK) { ESP_LOGE(TAG, "BatteryService 初始化失败");  return ESP_FAIL; }
     if (rtc_service_init()         != ESP_OK) { ESP_LOGE(TAG, "RTCService 初始化失败");      return ESP_FAIL; }
 
+    /* IMU 只服务尘埃动画的重力方向。设备可能没有 IMU（或芯片坏掉），
+       那时 App 退化为固定向下重力，其它功能不受影响，因此失败只告警。 */
+    if (imu_service_init() != ESP_OK) {
+        ESP_LOGW(TAG, "ImuService 初始化失败——重力方向将退化为固定向下");
+    }
+
     /* 设置持久化：失败只警告。NVS 里还有与凭据相关的状态，settings_service_init()
        明确拒绝擦除分区；存储坏掉时设备应降级继续工作，而不是整机起不来。 */
     if (settings_service_init() != ESP_OK) {
         ESP_LOGW(TAG, "SettingsService 初始化失败——设置将无法持久化");
+    }
+
+    /* 亮度/音量服务只负责下发，自己不读 NVS（服务之间不得互相调用）。
+       这里是**装配点**：由它把 SettingsService 里保存的值注入 DeviceService。
+       不在这里做的话，用户保存的亮度/音量要等打开一次控制中心才生效。 */
+    if (device_service_init() != ESP_OK) {
+        ESP_LOGW(TAG, "DeviceService 初始化失败——亮度/音量可能未应用");
+    }
+    uint8_t saved_brightness = DEVICE_SERVICE_DEFAULT_BRIGHTNESS;
+    uint8_t saved_volume     = DEVICE_SERVICE_DEFAULT_VOLUME;
+    if (settings_service_get_u8(DEVICE_SERVICE_KEY_BRIGHTNESS, &saved_brightness,
+                                DEVICE_SERVICE_DEFAULT_BRIGHTNESS) != ESP_OK) {
+        ESP_LOGW(TAG, "读取已保存的亮度失败，使用默认值 %u%%",
+                 (unsigned)saved_brightness);
+    }
+    if (settings_service_get_u8(DEVICE_SERVICE_KEY_VOLUME, &saved_volume,
+                                DEVICE_SERVICE_DEFAULT_VOLUME) != ESP_OK) {
+        ESP_LOGW(TAG, "读取已保存的音量失败，使用默认值 %u%%",
+                 (unsigned)saved_volume);
+    }
+    if (device_service_set_brightness(saved_brightness) != ESP_OK) {
+        ESP_LOGW(TAG, "下发已保存的亮度失败");
+    }
+    if (device_service_set_volume(saved_volume) != ESP_OK) {
+        ESP_LOGW(TAG, "下发已保存的音量失败");
     }
 
     /* BOOT 键服务：button_hal 已在 hal_init_all() 里就绪。 */
@@ -254,9 +316,22 @@ esp_err_t services_init_all(void) {
         ESP_LOGW(TAG, "ButtonService 初始化失败——BOOT 键事件不可用");
     }
 
+    /* 计时服务：放在 SettingsService 之后——它直接读写同一个 NVS 命名空间
+       以持久化闹钟。失败只警告，认证器与其余界面照常工作。 */
+    if (timer_service_init() != ESP_OK) {
+        ESP_LOGW(TAG, "TimerService 初始化失败——倒计时/秒表/闹钟不可用");
+    }
+
     /* 手势识别：只在主任务轮询，失败只影响下拉/上滑手势。 */
     if (ui_input_init() != ESP_OK) {
         ESP_LOGW(TAG, "手势输入初始化失败——顶部下拉将不可用");
+    }
+
+    /* 音乐服务：没插 SD 卡是正常状态（扫描进入 FAILED 并提示 "No SD card"），
+       初始化失败也只降级为“播放器不可用”，不能阻止设备启动。
+       本服务不碰 NVS——音量持久化归控制中心的 ControlApp。 */
+    if (music_service_init() != ESP_OK) {
+        ESP_LOGW(TAG, "MusicService 初始化失败——音乐播放器不可用");
     }
 
     ESP_LOGI(TAG, "全部系统服务初始化完成");
