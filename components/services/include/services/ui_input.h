@@ -1,14 +1,15 @@
 /**
  * @file ui_input.h
- * @brief 主界面边缘手势识别（从顶部下拉 / 从底部上滑）
+ * @brief 触摸输入解析（顶部下拉 / 横向右滑 / 2 秒长按）
  *
  * @details
  * 触摸控制器每帧只读一次：ui_input_poll() 读取并刷新 touch_hal 的缓存，
  * LVGL 的输入设备回调随后只读缓存。
  *
- * 识别出的手势通过 event_bus 发布，均无载荷：
- *   - EVENT_UI_SWIPE_DOWN  0x0040  从屏幕顶部下拉（用于打开控制中心）
- *   - EVENT_UI_SWIPE_UP    0x0041  从屏幕底部上滑
+ * 识别出的事件通过 event_bus 发布：
+ *   - EVENT_UI_SWIPE_DOWN        0x0040  从屏幕顶部下拉（用于打开控制中心）
+ *   - EVENT_UI_SWIPE_RIGHT       0x0045  横向右滑（返回主界面）
+ *   - EVENT_UI_TOUCH_LONG_PRESS  0x0046  按住满 2 秒（载荷 ui_touch_payload_t）
  * 安全确认弹窗显示期间不发布任何手势事件。
  */
 
@@ -35,7 +36,7 @@ extern "C" {
 esp_err_t ui_input_init(void);
 
 /**
- * @brief 读取一次触摸并识别边缘手势
+ * @brief 读取一次触摸并识别手势与长按
  *
  * @details
  * 传入参数：无
@@ -45,9 +46,12 @@ esp_err_t ui_input_init(void);
  *   2. 记录按下起点，松开时判断位移：
  *      - 起点在顶部 60 px 内，纵向位移 > 80 px 且横向位移 < 80 px
  *        → 发布 EVENT_UI_SWIPE_DOWN；
- *      - 起点在底部 80 px 内，纵向位移 < -80 px 且横向位移 < 80 px
- *        → 发布 EVENT_UI_SWIPE_UP；
- *   3. 安全确认弹窗活跃时不发布事件（那次触摸归 CTAP2 流程）。
+ *      - 横向位移 >= 100 px 且纵向位移 <= 60 px
+ *        → 发布 EVENT_UI_SWIPE_RIGHT；
+ *   3. 按住期间每帧检查：满 2000 ms 且手指没有离开起点 24 px
+ *      → 发布一次 EVENT_UI_TOUCH_LONG_PRESS，并**不再发布**本次的
+ *      EVENT_UI_TOUCH_UP（订阅方不必区分"长按"与"长按后松手"）；
+ *   4. 安全确认弹窗活跃时不发布事件（那次触摸归 CTAP2 流程）。
  * 返回哪些值：无
  * @note 必须在主任务调用（当前由 ui_service_update() 驱动）。
  */
