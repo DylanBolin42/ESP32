@@ -209,6 +209,25 @@ void music_service_get_scan_status(music_scan_status_t *out);
 esp_err_t music_service_get_track(uint16_t view_index, music_track_t *out);
 
 /**
+ * @brief 按完整路径查找曲目标题
+ *
+ * @details
+ * 传入参数：
+ *   - path: [in] 曲目的完整路径（例如闹钟里保存的铃声路径）
+ *   - out: [out] 标题输出缓冲
+ *   - out_len: [in] 输出缓冲字节数
+ * 做哪些处理：在**全部已索引曲目**里按路径精确匹配（不受当前筛选视图影响），
+ *            命中时把 title 拷贝出来。找不到时 out 置空串。
+ *            调用方通常只在配置变化时调用，不是每帧路径。
+ * 返回哪些值：
+ *   - ESP_OK: 找到并写入标题
+ *   - ESP_ERR_INVALID_ARG: path/out 为空或 out_len 为 0
+ *   - ESP_ERR_INVALID_STATE: 服务未初始化
+ *   - ESP_ERR_NOT_FOUND: 索引里没有这条路径
+ */
+esp_err_t music_service_get_title_by_path(const char *path, char *out, size_t out_len);
+
+/**
  * @brief 设置筛选条件
  *
  * @details

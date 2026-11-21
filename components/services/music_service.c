@@ -37,6 +37,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 
+#include "event_bus.h"
 #include "hal_layer/audio_hal.h"
 #include "hal_layer/storage_hal.h"
 #include "minimp3_adapter.h"
@@ -118,6 +119,15 @@ static int16_t           *s_pcm_mono;
 static music_status_t     s_status;
 static uint8_t            s_volume;
 static uint32_t           s_rng;
+/**
+ * 闹钟触发的"立即停止播放"请求。
+ *
+ * @details 事件回调可能运行在 TimerService 的任务上，因此回调只做两件事：
+ *          置这个标志、往播放队列投递一条 STOP 命令。真正的状态修改、文件
+ *          关闭与音频租约归还都在播放任务里完成。标志在每次 play_stream()
+ *          开始时清除，避免把"上一次空闲时收到的请求"误用到下一次播放。
+ */
+static volatile bool      s_alarm_stop_requested;
 
 /* ========================================================================= */
 /*                              小工具                                       */
@@ -134,6 +144,36 @@ static void unlock_state(void)
 {
     if (s_mutex != NULL) {
         xSemaphoreGive(s_mutex);
+    }
+}
+
+/**
+ * @brief EVENT_TIMER_ALARM_FIRED 的回调：让音乐给闹钟让出音频通路
+ *
+ * @details
+ * 传入参数：
+ *   - event_msg: [in] 事件消息（只关心闹钟触发）
+ *   - user_ctx: [in] 未使用
+ * 做哪些处理：**不在回调里直接停任务或操作 codec**——回调运行在 TimerService
+ *            的任务上。这里只置一个停止标志，并往播放队列投递一条 STOP 命令；
+ *            播放任务会在下一帧检查它，退出播放循环并归还音频租约。
+ *            闹钟关闭后音乐不会自动恢复。
+ * 返回哪些值：无
+ */
+static void on_timer_alarm_fired(const event_message_t *event_msg, void *user_ctx)
+{
+    (void)user_ctx;
+    if (event_msg == NULL || event_msg->event_id != EVENT_TIMER_ALARM_FIRED) {
+        return;
+    }
+
+    s_alarm_stop_requested = true;
+    if (s_play_q != NULL) {
+        music_cmd_t cmd = {
+            .type = MUSIC_CMD_STOP,
+            .index = 0,
+        };
+        (void)xQueueSend(s_play_q, &cmd, 0);
     }
 }
 
@@ -1411,7 +1451,21 @@ static void play_stream(uint16_t start_index)
     uint32_t opened_rate = 0;
     FILE *file = NULL;
 
+    /* 上一次空闲期间收到的闹钟请求不应误伤这一次用户主动发起的播放；
+       真正需要停止的请求还会以 STOP 命令的形式留在队列里。 */
+    s_alarm_stop_requested = false;
+
     for (;;) {
+        /* 闹钟触发：回调只置标志/投递命令，这里是真正停下并归还租约的地方。 */
+        if (s_alarm_stop_requested) {
+            s_alarm_stop_requested = false;
+            lock_state();
+            s_status.state = MUSIC_STATE_STOPPED;
+            s_status.error_msg[0] = '\0';
+            unlock_state();
+            goto cleanup;
+        }
+
         /* ---- 取目标曲目 ---- */
         music_track_t track;
         music_playback_state_t state;
@@ -1476,6 +1530,13 @@ static void play_stream(uint16_t start_index)
                 }
             }
             if (want_stop) {
+                /* 普通 Stop 已经由 music_service_stop() 改过状态；闹钟回调
+                   投递的 STOP 没有这一步，因此在这里统一落状态，保证界面
+                   看到的是 STOPPED 而不是残留的 PLAYING。 */
+                lock_state();
+                s_status.state = MUSIC_STATE_STOPPED;
+                s_status.error_msg[0] = '\0';
+                unlock_state();
                 goto cleanup;
             }
             if (want_restart) {
@@ -1726,6 +1787,7 @@ esp_err_t music_service_init(void)
     s_filter_value[0] = '\0';
     s_scan_state = MUSIC_SCAN_IDLE;
     s_scan_error[0] = '\0';
+    s_alarm_stop_requested = false;
     memset(&s_status, 0, sizeof(s_status));
     s_status.state = MUSIC_STATE_STOPPED;
     s_status.mode = MUSIC_MODE_SEQUENTIAL;
@@ -1739,6 +1801,16 @@ esp_err_t music_service_init(void)
     s_status.volume = s_volume;
 
     s_ready = true;
+
+    /* 闹钟触发时主动停止播放并归还音频租约（服务之间只通过 event_bus
+       通信，这里不 include TimerService.h）。订阅失败只影响"闹钟响时音乐
+       还在播"这一种冲突，因此只告警。 */
+    esp_err_t sub_err = event_bus_subscribe(EVENT_TIMER_ALARM_FIRED,
+                                            on_timer_alarm_fired, NULL);
+    if (sub_err != ESP_OK) {
+        ESP_LOGW(TAG, "订阅闹钟触发事件失败: %s——闹钟响时音乐不会自动停止",
+                 esp_err_to_name(sub_err));
+    }
 
     esp_err_t scan_err = music_service_start_scan();
     if (scan_err != ESP_OK) {
@@ -1860,6 +1932,31 @@ esp_err_t music_service_get_track(uint16_t view_index, music_track_t *out)
     *out = s_tracks[s_view[view_index]];
     unlock_state();
     return ESP_OK;
+}
+
+esp_err_t music_service_get_title_by_path(const char *path, char *out, size_t out_len)
+{
+    if (path == NULL || path[0] == '\0' || out == NULL || out_len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    out[0] = '\0';
+    if (!s_ready) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* 全量索引（不只是当前筛选视图）：闹钟保存的铃声可能落在一个已经被
+       筛掉的专辑里，但那不影响按路径找到它的标题。 */
+    esp_err_t result = ESP_ERR_NOT_FOUND;
+    lock_state();
+    for (uint16_t i = 0; i < s_track_count; i++) {
+        if (strcmp(s_tracks[i].path, path) == 0) {
+            copy_text(out, out_len, s_tracks[i].title);
+            result = ESP_OK;
+            break;
+        }
+    }
+    unlock_state();
+    return result;
 }
 
 esp_err_t music_service_set_filter(music_filter_type_t type, const char *value)
