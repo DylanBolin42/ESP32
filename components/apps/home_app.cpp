@@ -1,11 +1,12 @@
 /**
  * @file home_app.cpp
- * @brief 主界面 App 实现：RTC 时钟与触摸设时
+ * @brief 主界面 App 实现：RTC 时钟与滚轮设时
  *
  * @details
  * 绘制只走 `services/ui_draw.h`，时间只走 `RTCService`。界面是 retained mode：
- * 文本对象建一次，时间变化时用 ui_draw_text_update() 改内容，不在 update()
- * 里反复创建对象。
+ * 文本对象建一次，时间变化时用 ui_draw_text_update() 改内容；设时界面的 5 个
+ * 滚轮也只在进入设时模式时创建一次，之后每帧只 update()，不在 update() 里
+ * 反复创建对象。
  */
 
 #include "HomeApp.h"
@@ -39,24 +40,25 @@ constexpr int32_t kClockRight = kWidth - 32;
 constexpr int32_t kClockTop   = 130;
 constexpr int32_t kClockBottom = 282;
 
-/* ---- 设时模式布局 ---- */
-constexpr int32_t kRowTop      = 84;
-constexpr int32_t kRowStep     = 52;
-constexpr int32_t kButtonH     = 44;
-constexpr int32_t kButtonW     = 52;
-constexpr int32_t kMinusX      = 16;
-constexpr int32_t kPlusX       = kWidth - 16 - kButtonW;
-constexpr int32_t kFieldNameX  = 84;
-constexpr int32_t kFieldValueX = 232;
-constexpr int32_t kActionY     = 384;
-constexpr int32_t kActionH     = 48;
+/* ---- 设时模式布局：5 列滚轮 + 底部按钮 ---- */
+constexpr int32_t kWheelX0     = 8;
+constexpr int32_t kWheelStep   = 70;
+constexpr int32_t kWheelW      = 64;
+constexpr int32_t kWheelY      = 96;
+constexpr int32_t kWheelH      = 240;
+constexpr int32_t kWheelRowH   = 48;
+constexpr int32_t kWheelTitleY = 72;
+constexpr int32_t kActionY     = 360;
+constexpr int32_t kActionH     = 52;
+constexpr int32_t kActionTextY = kActionY + (kActionH - 24) / 2;
+constexpr int32_t kEditHintY   = 338;
 
 /* ---- 配色 ---- */
 constexpr uint32_t kColorDate   = 0x8FA3B8;
 constexpr uint32_t kColorTime   = 0xFFFFFF;
 constexpr uint32_t kColorHint   = 0x5E7184;
 constexpr uint32_t kColorStatus = 0xFFB454;
-constexpr uint32_t kColorButton = 0x243447;
+constexpr uint32_t kColorBand   = 0x243447;
 constexpr uint32_t kColorCancel = 0x3A2A2A;
 constexpr uint32_t kColorSave   = 0x1F6F4A;
 
@@ -67,7 +69,7 @@ constexpr uint32_t kColorSave   = 0x1F6F4A;
  * 传入参数：
  *   - year: [in] 年份
  *   - month: [in] 月份（1..12）
- * 做哪些处理：按公历闰年规则计算，用于设时界面的日期回绕与合法性收敛。
+ * 做哪些处理：按公历闰年规则计算，用于设时界面的日期收敛。
  * 返回哪些值：该月天数（参数越界时按 31 处理）
  */
 int days_in_month(int year, int month) {
@@ -93,6 +95,29 @@ bool fields_valid(const rtc_time_t &t) {
            t.month >= 1 && t.month <= 12 &&
            t.day >= 1 && t.day <= 31 &&
            t.hour <= 23 && t.minute <= 59 && t.second <= 59;
+}
+
+/* ---- 滚轮条目文本：下标 → 显示值 ---- */
+
+/** 年：下标 0..99 对应 2000..2099 */
+const char *wheel_text_year(void *ctx, int index, char *buf, size_t cap) {
+    (void)ctx;
+    snprintf(buf, cap, "%d", 2000 + index);
+    return buf;
+}
+
+/** 月/日：下标 0 对应 1，两位补零 */
+const char *wheel_text_plus_one(void *ctx, int index, char *buf, size_t cap) {
+    (void)ctx;
+    snprintf(buf, cap, "%02d", index + 1);
+    return buf;
+}
+
+/** 时/分：下标即显示值，两位补零 */
+const char *wheel_text_index(void *ctx, int index, char *buf, size_t cap) {
+    (void)ctx;
+    snprintf(buf, cap, "%02d", index);
+    return buf;
 }
 
 } // namespace
@@ -153,9 +178,8 @@ esp_err_t HomeApp::init() {
     m_rtc_error_logged  = false;
     m_now               = rtc_time_t{};
     m_shown             = rtc_time_t{};
-    for (int i = 0; i < kFieldCount; ++i) {
-        m_edit[i] = 0;
-    }
+    m_drag_wheel        = -1;
+    destroy_wheels();
 
     m_canvas = ui_service_create_app_canvas(getName());
     if (m_canvas == nullptr) {
@@ -174,6 +198,10 @@ void HomeApp::build_display_ui() {
         return;
     }
 
+    /* 画布即将被清空，滚轮句柄必须先作废。 */
+    destroy_wheels();
+    m_drag_wheel = -1;
+
     esp_err_t err = ui_draw_reset(m_canvas);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "清空画布失败: %s", esp_err_to_name(err));
@@ -185,9 +213,6 @@ void HomeApp::build_display_ui() {
     m_seconds_item   = nullptr;
     m_status_item    = nullptr;
     m_hint_item      = nullptr;
-    for (int i = 0; i < kFieldCount; ++i) {
-        m_edit_value_items[i] = nullptr;
-    }
     m_edit_hint_item = nullptr;
 
     m_date_item    = add_text(kWidth / 2, kDateY, UI_FONT_BODY, UI_ALIGN_CENTER,
@@ -199,30 +224,88 @@ void HomeApp::build_display_ui() {
     m_status_item  = add_text(kWidth / 2, kStatusY, UI_FONT_TITLE, UI_ALIGN_CENTER,
                               kColorStatus, "Not calibrated");
     m_hint_item    = add_text(kWidth / 2, kHintY, UI_FONT_SMALL, UI_ALIGN_CENTER,
-                              kColorHint, "Tap clock to set time");
+                              kColorHint, "Hold clock 2 s to set time");
 
     m_have_shown = false;
     apply_display_state(true);
 }
 
-void HomeApp::build_settime_ui() {
+void HomeApp::destroy_wheels() {
+    for (int i = 0; i < kFieldCount; ++i) {
+        m_wheels[i].destroy();
+    }
+    m_wheels_ready = false;
+    m_drag_wheel   = -1;
+}
+
+bool HomeApp::create_wheels(const rtc_time_t &base) {
+    const int  initial[kFieldCount] = {
+        base.year - 2000, base.month - 1, base.day - 1, base.hour, base.minute
+    };
+    const int  counts[kFieldCount]  = {100, 12, 31, 24, 60};
+    const bool wraps[kFieldCount]   = {false, false, false, true, true};
+    const UiWheel::TextFn fns[kFieldCount] = {
+        wheel_text_year, wheel_text_plus_one, wheel_text_plus_one,
+        wheel_text_index, wheel_text_index
+    };
+
+    m_wheels_ready = true;
+    for (int i = 0; i < kFieldCount; ++i) {
+        UiWheel::Config cfg{};
+        cfg.x            = kWheelX0 + i * kWheelStep;
+        cfg.y            = kWheelY;
+        cfg.w            = kWheelW;
+        cfg.h            = kWheelH;
+        cfg.row_h        = kWheelRowH;
+        cfg.font         = UI_FONT_SMALL;
+        cfg.color_active = kColorTime;
+        cfg.color_muted  = kColorDate;
+        cfg.color_band   = kColorBand;
+        cfg.item_count   = counts[i];
+        cfg.wrap         = wraps[i];
+        cfg.text         = fns[i];
+        cfg.ctx          = nullptr;
+
+        esp_err_t err = m_wheels[i].create(m_canvas, cfg, initial[i]);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "创建第 %d 个设时滚轮失败: %s", i, esp_err_to_name(err));
+            m_wheels_ready = false;
+        }
+    }
+    return m_wheels_ready;
+}
+
+void HomeApp::sync_day_range() {
+    if (!m_wheels_ready) {
+        return;
+    }
+    const int year  = 2000 + m_wheels[0].value();
+    const int month = 1 + m_wheels[1].value();
+    const int max_day = days_in_month(year, month);
+    if (m_wheels[2].value() > max_day - 1) {
+        /* 立即收敛，避免界面上短暂出现 2 月 31 日这种不存在的日期。 */
+        m_wheels[2].set_value(max_day - 1, false);
+        (void)m_wheels[2].update();  /* 本帧就重排，不等下一帧 */
+    }
+}
+
+void HomeApp::build_settime_ui(const rtc_time_t &base) {
     if (m_canvas == nullptr) {
         return;
     }
+
+    destroy_wheels();
 
     esp_err_t err = ui_draw_reset(m_canvas);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "清空画布失败: %s", esp_err_to_name(err));
     }
 
-    m_date_item  = nullptr;
-    m_time_item  = nullptr;
-    m_seconds_item = nullptr;
-    m_status_item  = nullptr;
-    m_hint_item    = nullptr;
-    for (int i = 0; i < kFieldCount; ++i) {
-        m_edit_value_items[i] = nullptr;
-    }
+    m_date_item      = nullptr;
+    m_time_item      = nullptr;
+    m_seconds_item   = nullptr;
+    m_status_item    = nullptr;
+    m_hint_item      = nullptr;
     m_edit_hint_item = nullptr;
 
     add_text(kWidth / 2, 18, UI_FONT_TITLE, UI_ALIGN_CENTER, kColorTime, "Set Time");
@@ -230,46 +313,30 @@ void HomeApp::build_settime_ui() {
     static const char *const kFieldNames[kFieldCount] = {
         "Year", "Month", "Day", "Hour", "Minute"
     };
-
     for (int i = 0; i < kFieldCount; ++i) {
-        const int32_t row_y = kRowTop + i * kRowStep;
-
-        ui_rect_t minus = {kMinusX, row_y, kButtonW, kButtonH, 12, kColorButton, 255};
-        if (ui_draw_rect(m_canvas, &minus) == nullptr) {
-            ESP_LOGW(TAG, "创建减号按钮失败（第 %d 行）", i);
-        }
-        add_text(kMinusX + kButtonW / 2, row_y + 8, UI_FONT_BODY,
-                 UI_ALIGN_CENTER, kColorTime, "-");
-
-        add_text(kFieldNameX, row_y + 10, UI_FONT_BODY, UI_ALIGN_LEFT,
+        const int32_t center_x = kWheelX0 + i * kWheelStep + kWheelW / 2;
+        add_text(center_x, kWheelTitleY, UI_FONT_SMALL, UI_ALIGN_CENTER,
                  kColorDate, kFieldNames[i]);
-
-        m_edit_value_items[i] = add_text(kFieldValueX, row_y + 10, UI_FONT_BODY,
-                                         UI_ALIGN_CENTER, kColorTime, "00");
-
-        ui_rect_t plus = {kPlusX, row_y, kButtonW, kButtonH, 12, kColorButton, 255};
-        if (ui_draw_rect(m_canvas, &plus) == nullptr) {
-            ESP_LOGW(TAG, "创建加号按钮失败（第 %d 行）", i);
-        }
-        add_text(kPlusX + kButtonW / 2, row_y + 8, UI_FONT_BODY,
-                 UI_ALIGN_CENTER, kColorTime, "+");
     }
+
+    const bool wheels_ok = create_wheels(base);
 
     ui_rect_t cancel = {16, kActionY, 160, kActionH, 12, kColorCancel, 255};
     if (ui_draw_rect(m_canvas, &cancel) == nullptr) {
         ESP_LOGW(TAG, "创建取消按钮失败");
     }
-    add_text(96, kActionY + 10, UI_FONT_BODY, UI_ALIGN_CENTER, kColorTime, "Cancel");
+    add_text(96, kActionTextY, UI_FONT_BODY, UI_ALIGN_CENTER, kColorTime, "Cancel");
 
     ui_rect_t save = {192, kActionY, 160, kActionH, 12, kColorSave, 255};
     if (ui_draw_rect(m_canvas, &save) == nullptr) {
         ESP_LOGW(TAG, "创建保存按钮失败");
     }
-    add_text(272, kActionY + 10, UI_FONT_BODY, UI_ALIGN_CENTER, kColorTime, "Save");
+    add_text(272, kActionTextY, UI_FONT_BODY, UI_ALIGN_CENTER, kColorTime, "Save");
 
-    m_edit_hint_item = add_text(kWidth / 2, 348, UI_FONT_SMALL, UI_ALIGN_CENTER,
-                                kColorHint, "Adjust values, then Save");
-    update_edit_labels();
+    m_edit_hint_item = add_text(kWidth / 2, kEditHintY, UI_FONT_SMALL,
+                                UI_ALIGN_CENTER, kColorHint,
+                                wheels_ok ? "Adjust values, then Save"
+                                          : "Wheel init failed");
 }
 
 void HomeApp::apply_display_state(bool force) {
@@ -306,7 +373,7 @@ void HomeApp::apply_display_state(bool force) {
         snprintf(buf, sizeof(buf), "%02u", (unsigned)m_now.second);
         set_text(m_seconds_item, buf);
 
-        set_text(m_hint_item, "Tap clock to set time");
+        set_text(m_hint_item, "Hold clock 2 s to set time");
     } else {
         show_item(m_date_item, false);
         show_item(m_time_item, false);
@@ -314,19 +381,7 @@ void HomeApp::apply_display_state(bool force) {
         show_item(m_status_item, true);
 
         set_text(m_status_item, "Not calibrated");
-        set_text(m_hint_item, "Tap clock to set the time");
-    }
-}
-
-void HomeApp::update_edit_labels() {
-    char buf[8];
-
-    for (int i = 0; i < kFieldCount; ++i) {
-        switch (i) {
-            case 0: snprintf(buf, sizeof(buf), "%04d", m_edit[i]); break;
-            default: snprintf(buf, sizeof(buf), "%02d", m_edit[i]); break;
-        }
-        set_text(m_edit_value_items[i], buf);
+        set_text(m_hint_item, "Hold clock 2 s to set time");
     }
 }
 
@@ -398,14 +453,8 @@ void HomeApp::enter_set_mode() {
         base.minute = 0;
     }
 
-    m_edit[0] = base.year;
-    m_edit[1] = base.month;
-    m_edit[2] = base.day;
-    m_edit[3] = base.hour;
-    m_edit[4] = base.minute;
-
     m_mode = Mode::SET_TIME;
-    build_settime_ui();
+    build_settime_ui(base);
     ESP_LOGI(TAG, "进入设时模式");
 }
 
@@ -418,64 +467,25 @@ void HomeApp::leave_set_mode() {
     refresh_time();
 }
 
-void HomeApp::adjust_field(int field, int delta) {
-    if (field < 0 || field >= kFieldCount) {
+void HomeApp::save_edit() {
+    if (!m_wheels_ready) {
+        set_text(m_edit_hint_item, "Wheels not ready");
         return;
     }
 
-    switch (field) {
-        case 0: {  /* 年 */
-            m_edit[0] += delta;
-            if (m_edit[0] > 2099) { m_edit[0] = 2000; }
-            if (m_edit[0] < 2000) { m_edit[0] = 2099; }
-            break;
-        }
-        case 1: {  /* 月 */
-            m_edit[1] += delta;
-            if (m_edit[1] > 12) { m_edit[1] = 1; }
-            if (m_edit[1] < 1)  { m_edit[1] = 12; }
-            break;
-        }
-        case 2: {  /* 日 */
-            const int max_day = days_in_month(m_edit[0], m_edit[1]);
-            m_edit[2] += delta;
-            if (m_edit[2] > max_day) { m_edit[2] = 1; }
-            if (m_edit[2] < 1)       { m_edit[2] = max_day; }
-            break;
-        }
-        case 3: {  /* 时 */
-            m_edit[3] += delta;
-            if (m_edit[3] > 23) { m_edit[3] = 0; }
-            if (m_edit[3] < 0)  { m_edit[3] = 23; }
-            break;
-        }
-        default: {  /* 分 */
-            m_edit[4] += delta;
-            if (m_edit[4] > 59) { m_edit[4] = 0; }
-            if (m_edit[4] < 0)  { m_edit[4] = 59; }
-            break;
-        }
-    }
-
-    /* 改年/月后把「日」收敛到该月合法范围（例如 1/31 → 2/28）。 */
-    if (field == 0 || field == 1) {
-        const int max_day = days_in_month(m_edit[0], m_edit[1]);
-        if (m_edit[2] > max_day) {
-            m_edit[2] = max_day;
-        }
-    }
-
-    update_edit_labels();
-}
-
-void HomeApp::save_edit() {
     rtc_time_t t = {};
-    t.year   = (uint16_t)m_edit[0];
-    t.month  = (uint8_t)m_edit[1];
-    t.day    = (uint8_t)m_edit[2];
-    t.hour   = (uint8_t)m_edit[3];
-    t.minute = (uint8_t)m_edit[4];
+    t.year   = (uint16_t)(2000 + m_wheels[0].value());
+    t.month  = (uint8_t)(1 + m_wheels[1].value());
+    t.day    = (uint8_t)(1 + m_wheels[2].value());
+    t.hour   = (uint8_t)m_wheels[3].value();
+    t.minute = (uint8_t)m_wheels[4].value();
     t.second = 0;
+
+    /* 防御性收敛：正常路径下 update() 已经夹过一次。 */
+    const int max_day = days_in_month(t.year, t.month);
+    if (t.day > max_day) {
+        t.day = (uint8_t)max_day;
+    }
 
     esp_err_t err = rtc_service_set_datetime(&t);
     if (err != ESP_OK) {
@@ -494,22 +504,21 @@ void HomeApp::save_edit() {
     leave_set_mode();
 }
 
-void HomeApp::handle_settime_touch(int16_t x, int16_t y) {
-    for (int i = 0; i < kFieldCount; ++i) {
-        const int32_t row_y = kRowTop + i * kRowStep;
-        if (y < row_y || y >= row_y + kButtonH) {
-            continue;
-        }
-        if (x >= kMinusX && x < kMinusX + kButtonW) {
-            adjust_field(i, -1);
-            return;
-        }
-        if (x >= kPlusX && x < kPlusX + kButtonW) {
-            adjust_field(i, 1);
-            return;
+void HomeApp::handle_settime_down(int16_t x, int16_t y) {
+    m_drag_wheel = -1;
+
+    /* 先判滚轮：一旦命中就进入拖动状态，等后续 MOVE/UP 完成这次滑动。 */
+    if (m_wheels_ready) {
+        for (int i = 0; i < kFieldCount; ++i) {
+            if (m_wheels[i].contains(x, y)) {
+                m_wheels[i].on_touch_down(x, y);
+                m_drag_wheel = i;
+                return;
+            }
         }
     }
 
+    /* 再判按钮：按钮在按下即生效，和改值按钮之外的区域一样被本界面消费。 */
     if (y >= kActionY && y < kActionY + kActionH) {
         if (x >= 16 && x < 176) {
             ESP_LOGI(TAG, "设时取消");
@@ -523,17 +532,41 @@ void HomeApp::handle_settime_touch(int16_t x, int16_t y) {
     }
 }
 
+void HomeApp::handle_settime_move(int16_t x, int16_t y) {
+    if (m_wheels_ready && m_drag_wheel >= 0 && m_drag_wheel < kFieldCount) {
+        m_wheels[m_drag_wheel].on_touch_move(x, y);
+    }
+}
+
+void HomeApp::handle_settime_up() {
+    if (m_wheels_ready && m_drag_wheel >= 0 && m_drag_wheel < kFieldCount) {
+        m_wheels[m_drag_wheel].on_touch_up();
+    }
+    m_drag_wheel = -1;
+}
+
 void HomeApp::update() {
     const uint32_t now = now_ms();
 
-    if (m_mode == Mode::DISPLAY && (uint32_t)(now - m_last_rtc_ms) >= 1000u) {
-        m_last_rtc_ms = now;
-        refresh_time();
+    if (m_mode == Mode::DISPLAY) {
+        if ((uint32_t)(now - m_last_rtc_ms) >= 1000u) {
+            m_last_rtc_ms = now;
+            refresh_time();
+        }
+        return;
+    }
+
+    /* 设时模式：滚轮的吸附动画与重排必须在主循环里每帧推进。 */
+    if (m_wheels_ready) {
+        for (int i = 0; i < kFieldCount; ++i) {
+            m_wheels[i].update();
+        }
+        sync_day_range();
     }
 }
 
 void HomeApp::draw() {
-    /* retained mode：文本对象留在屏上，时间变化时在 refresh_time() 里更新，
+    /* retained mode：滚轮在 update() 里推进，文本在 refresh_time() 里更新，
        这里没有逐帧绘制工作。 */
 }
 
@@ -553,6 +586,28 @@ bool HomeApp::onEvent(const event_message_t *event_msg) {
             }
             return false;
 
+        case EVENT_UI_TOUCH_LONG_PRESS: {
+            if (event_msg->data == nullptr ||
+                event_msg->data_len < sizeof(ui_touch_payload_t)) {
+                return false;
+            }
+            ui_touch_payload_t p = {};
+            memcpy(&p, event_msg->data, sizeof(p));
+
+            if (m_mode == Mode::SET_TIME) {
+                /* 长按落在滚轮上也只当作取消拖动：设时界面里没有长按动作。 */
+                handle_settime_up();
+                return true;
+            }
+
+            if (p.x >= kClockLeft && p.x <= kClockRight &&
+                p.y >= kClockTop && p.y <= kClockBottom) {
+                enter_set_mode();
+                return true;
+            }
+            return false;
+        }
+
         case EVENT_UI_TOUCH_DOWN: {
             if (event_msg->data == nullptr ||
                 event_msg->data_len < sizeof(ui_touch_payload_t)) {
@@ -563,22 +618,36 @@ bool HomeApp::onEvent(const event_message_t *event_msg) {
             memcpy(&p, event_msg->data, sizeof(p));
 
             if (m_mode == Mode::DISPLAY) {
-                if (p.x >= kClockLeft && p.x <= kClockRight &&
-                    p.y >= kClockTop && p.y <= kClockBottom) {
-                    enter_set_mode();
-                    return true;
-                }
+                /* 单击不再进入设时；不消费，留给手势识别与默认路由。 */
                 return false;
             }
 
-            handle_settime_touch(p.x, p.y);
+            handle_settime_down(p.x, p.y);
             return true;
         }
 
-        case EVENT_UI_TOUCH_MOVE:
+        case EVENT_UI_TOUCH_MOVE: {
+            if (event_msg->data == nullptr ||
+                event_msg->data_len < sizeof(ui_touch_payload_t)) {
+                return m_mode == Mode::SET_TIME;
+            }
+            ui_touch_payload_t p = {};
+            memcpy(&p, event_msg->data, sizeof(p));
+
+            if (m_mode != Mode::SET_TIME) {
+                return false;
+            }
+            handle_settime_move(p.x, p.y);
+            return true;
+        }
+
         case EVENT_UI_TOUCH_UP:
             /* 设时界面自己接管触摸序列；显示模式不消费（默认路由也无动作）。 */
-            return m_mode == Mode::SET_TIME;
+            if (m_mode != Mode::SET_TIME) {
+                return false;
+            }
+            handle_settime_up();
+            return true;
 
         default:
             return false;
@@ -586,6 +655,8 @@ bool HomeApp::onEvent(const event_message_t *event_msg) {
 }
 
 void HomeApp::destroy() {
+    destroy_wheels();
+
     if (m_canvas != nullptr) {
         esp_err_t err = ui_service_destroy_app_canvas(m_canvas);
         if (err != ESP_OK) {
@@ -600,9 +671,6 @@ void HomeApp::destroy() {
     m_status_item    = nullptr;
     m_hint_item      = nullptr;
     m_edit_hint_item = nullptr;
-    for (int i = 0; i < kFieldCount; ++i) {
-        m_edit_value_items[i] = nullptr;
-    }
 
     m_mode       = Mode::DISPLAY;
     m_have_shown = false;
