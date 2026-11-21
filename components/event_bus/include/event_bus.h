@@ -30,6 +30,12 @@ extern "C" {
 #define EVENT_UI_TOUCH_DOWN             0x0042  /**< 手指按下（载荷 ui_touch_payload_t） */
 #define EVENT_UI_TOUCH_MOVE             0x0043  /**< 手指移动（载荷 ui_touch_payload_t，坐标有变化才发） */
 #define EVENT_UI_TOUCH_UP               0x0044  /**< 手指抬起（载荷 ui_touch_payload_t，坐标为抬起点） */
+/* 计时服务事件（0x0070–0x007F 段，载荷结构定义在 services/TimerService.h）。
+   同步分发：载荷指针只在发布期间有效，订阅方必须当场拷贝。 */
+#define EVENT_TIMER_COUNTDOWN_DONE      0x0070  /**< 倒计时归零（无载荷） */
+#define EVENT_TIMER_ALARM_FIRED         0x0071  /**< 闹钟触发（载荷 timer_alarm_event_t） */
+#define EVENT_TIMER_ALARM_DISMISSED     0x0072  /**< 闹钟被关闭（载荷 timer_alarm_event_t） */
+#define EVENT_TIMER_STATE_CHANGED       0x0073  /**< 倒计时/秒表/闹钟状态变化（载荷 timer_state_event_t） */
 #define EVENT_SECURITY_PROMPT_SHOWN     0x0100  /**< 安全确认弹窗已真正显示（无载荷） */
 #define EVENT_SECURITY_PROMPT_HIDDEN    0x0101  /**< 安全确认弹窗已关闭（无载荷） */
 #define EVENT_NOTIFICATION_POSTED       0x0200  /**< 全局系统通知发布事件 */
