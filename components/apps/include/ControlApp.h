@@ -218,6 +218,14 @@ private:
     ui_item_handle_t m_battery_value{nullptr};
 
     DragTarget m_drag{DragTarget::NONE};  /**< 当前拖动的滑条 */
+    /**
+     * 刚结束一次滑条拖动，随后若来一次右滑手势要吃掉它。
+     *
+     * @details 滑条本来就是横向拖动，用户把音量拖到 80% 再松手会产生一次
+     *          EVENT_UI_SWIPE_RIGHT（位移足够长）；不消费的话面板会被莫名
+     *          其妙地关掉。每次新的按下都把它清为 false。
+     */
+    bool       m_slider_swiped{false};
     uint8_t    m_brightness{0};           /**< 界面显示的亮度 */
     uint8_t    m_volume{0};               /**< 界面显示的音量 */
 

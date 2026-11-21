@@ -26,10 +26,19 @@ extern "C" {
 #define EVENT_BATTERY_UPDATE            0x0020  /**< PMIC 电池电量或充电状态变更事件 */
 #define EVENT_RTC_TICK                  0x0030  /**< RTC 硬件秒/分 Tick 更新事件 */
 #define EVENT_UI_SWIPE_DOWN             0x0040  /**< 从屏幕顶部下拉手势（无载荷） */
-#define EVENT_UI_SWIPE_UP               0x0041  /**< 从屏幕底部上滑手势（无载荷） */
+/* 0x0041 已停用：原"从底部上滑"，改为横向右滑返回（见 EVENT_UI_SWIPE_RIGHT）。
+   编号留空不复用，避免旧固件的日志解读错位。 */
 #define EVENT_UI_TOUCH_DOWN             0x0042  /**< 手指按下（载荷 ui_touch_payload_t） */
 #define EVENT_UI_TOUCH_MOVE             0x0043  /**< 手指移动（载荷 ui_touch_payload_t，坐标有变化才发） */
 #define EVENT_UI_TOUCH_UP               0x0044  /**< 手指抬起（载荷 ui_touch_payload_t，坐标为抬起点） */
+#define EVENT_UI_SWIPE_RIGHT            0x0045  /**< 横向右滑手势（无载荷）：返回主界面 */
+/**
+ * @brief 触摸长按满 2 秒（载荷 ui_touch_payload_t，坐标为长按点）
+ *
+ * @details 每次按压只发一次。发出之后这次按压的 EVENT_UI_TOUCH_UP **不再发送**，
+ *          订阅方不必再区分"长按"和"长按后松手"。
+ */
+#define EVENT_UI_TOUCH_LONG_PRESS       0x0046
 /* 计时服务事件（0x0070–0x007F 段，载荷结构定义在 services/TimerService.h）。
    同步分发：载荷指针只在发布期间有效，订阅方必须当场拷贝。 */
 #define EVENT_TIMER_COUNTDOWN_DONE      0x0070  /**< 倒计时归零（无载荷） */

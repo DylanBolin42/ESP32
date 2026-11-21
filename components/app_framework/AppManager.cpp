@@ -37,11 +37,12 @@ esp_err_t AppManager::beginEventRouting() {
         EVENT_UI_TOUCH_DOWN,
         EVENT_UI_TOUCH_MOVE,
         EVENT_UI_TOUCH_UP,
+        EVENT_UI_TOUCH_LONG_PRESS,
         EVENT_KEY_BOOT_DOWN,
         EVENT_KEY_BOOT_UP,
         EVENT_KEY_BOOT_LONG,
         EVENT_UI_SWIPE_DOWN,
-        EVENT_UI_SWIPE_UP,
+        EVENT_UI_SWIPE_RIGHT,
     };
 
     for (uint32_t event_id : routed_events) {
@@ -219,7 +220,10 @@ void AppManager::handleGlobalEvent(const event_message_t *event_msg) {
             }
             break;
 
-        case EVENT_UI_SWIPE_UP:
+        case EVENT_UI_SWIPE_RIGHT:
+            /* 横向右滑 = 返回主界面。原来是"从底部上滑"，改成右滑是因为上滑
+               落在音乐列表、滚轮这些可以纵向拖动的控件上会互相抢手势。
+               带水平拖动的界面（控制中心滑条）必须在前台 App 里消费该事件。 */
             if (active != AppNames::HOME) {
                 requestSwitchTo(AppNames::HOME);
             }

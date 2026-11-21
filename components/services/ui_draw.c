@@ -42,6 +42,7 @@ typedef struct {
     lv_obj_t          *obj;     /**< NULL 表示空槽 */
     ui_canvas_handle_t canvas;  /**< 所属画布，用于按画布批量清理 */
     ui_item_kind_t     kind;
+    ui_align_t         align;   /**< 创建时的锚点方式，ui_draw_move() 据此重定位 */
 } ui_item_entry_t;
 
 typedef struct {
@@ -79,12 +80,14 @@ static ui_item_entry_t *find_item(ui_item_handle_t item) {
     return NULL;
 }
 
-static void register_item(lv_obj_t *obj, ui_canvas_handle_t canvas, ui_item_kind_t kind) {
+static void register_item(lv_obj_t *obj, ui_canvas_handle_t canvas, ui_item_kind_t kind,
+                          ui_align_t align) {
     for (int i = 0; i < UI_DRAW_MAX_ITEMS; i++) {
         if (s_items[i].obj == NULL) {
             s_items[i].obj = obj;
             s_items[i].canvas = canvas;
             s_items[i].kind = kind;
+            s_items[i].align = align;
             return;
         }
     }
@@ -96,6 +99,41 @@ static void register_item(lv_obj_t *obj, ui_canvas_handle_t canvas, ui_item_kind
 static void unregister_item(ui_item_entry_t *entry) {
     entry->obj = NULL;
     entry->canvas = NULL;
+}
+
+/**
+ * @brief 按锚点方式把一个对象放到 (x, y)
+ *
+ * @details
+ * 传入参数：
+ *   - obj: [in] LVGL 对象
+ *   - kind / align: [in] 对象种类与锚点方式
+ *   - x / y: [in] 锚点坐标（语义与 ui_text_t / ui_rect_t 一致）
+ * 做哪些处理：文本用 align 定位（标签宽度自动，只有相对父对象对齐才能让
+ *            CENTER / RIGHT 真正以文字边缘为准）；矩形直接 set_pos。
+ *            ui_draw_text() 与 ui_draw_move() 共用这一份定位逻辑，避免两处
+ *            对同一句柄算出不同的位置。
+ * 返回哪些值：无
+ */
+static void apply_position(lv_obj_t *obj, ui_item_kind_t kind, ui_align_t align,
+                           int32_t x, int32_t y) {
+    if (kind != UI_ITEM_KIND_TEXT) {
+        lv_obj_set_pos(obj, x, y);
+        return;
+    }
+
+    switch (align) {
+        case UI_ALIGN_CENTER:
+            lv_obj_align(obj, LV_ALIGN_TOP_MID, x - BOARD_LCD_WIDTH / 2, y);
+            break;
+        case UI_ALIGN_RIGHT:
+            lv_obj_align(obj, LV_ALIGN_TOP_RIGHT, x - BOARD_LCD_WIDTH, y);
+            break;
+        case UI_ALIGN_LEFT:
+        default:
+            lv_obj_set_pos(obj, x, y);
+            break;
+    }
 }
 
 static ui_layer_entry_t *find_layer(ui_layer_handle_t layer) {
@@ -190,7 +228,7 @@ ui_item_handle_t ui_draw_rect(ui_canvas_handle_t canvas, const ui_rect_t *r) {
     }
 
     lv_obj_remove_style_all(obj);
-    lv_obj_set_pos(obj, r->x, r->y);
+    apply_position(obj, UI_ITEM_KIND_RECT, UI_ALIGN_LEFT, r->x, r->y);
     lv_obj_set_size(obj, r->w, r->h);
     lv_obj_set_style_bg_color(obj, lv_color_hex(r->color), 0);
     lv_obj_set_style_bg_opa(obj, (lv_opa_t)r->opacity, 0);
@@ -199,7 +237,7 @@ ui_item_handle_t ui_draw_rect(ui_canvas_handle_t canvas, const ui_rect_t *r) {
     lv_obj_set_style_pad_all(obj, 0, 0);
     lv_obj_set_scrollable(obj, false);
 
-    register_item(obj, canvas, UI_ITEM_KIND_RECT);
+    register_item(obj, canvas, UI_ITEM_KIND_RECT, UI_ALIGN_LEFT);
     return (ui_item_handle_t)obj;
 }
 
@@ -239,23 +277,22 @@ ui_item_handle_t ui_draw_text(ui_canvas_handle_t canvas, const ui_text_t *t, con
 
     /* 用 align 定位而不是直接 set_pos：标签宽度是自动的，只有相对父对象
        对齐才能让 CENTER / RIGHT 真正以文字边缘为准。 */
-    switch (t->align) {
-        case UI_ALIGN_CENTER:
-            lv_obj_align(label, LV_ALIGN_TOP_MID,
-                         t->x - BOARD_LCD_WIDTH / 2, t->y);
-            break;
-        case UI_ALIGN_RIGHT:
-            lv_obj_align(label, LV_ALIGN_TOP_RIGHT,
-                         t->x - BOARD_LCD_WIDTH, t->y);
-            break;
-        case UI_ALIGN_LEFT:
-        default:
-            lv_obj_set_pos(label, t->x, t->y);
-            break;
-    }
+    apply_position(label, UI_ITEM_KIND_TEXT, t->align, t->x, t->y);
 
-    register_item(label, canvas, UI_ITEM_KIND_TEXT);
+    register_item(label, canvas, UI_ITEM_KIND_TEXT, t->align);
     return (ui_item_handle_t)label;
+}
+
+esp_err_t ui_draw_move(ui_item_handle_t item, int32_t x, int32_t y) {
+    if (item == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ui_item_entry_t *entry = find_item(item);
+    if (entry == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    apply_position((lv_obj_t *)item, entry->kind, entry->align, x, y);
+    return ESP_OK;
 }
 
 esp_err_t ui_draw_text_update(ui_item_handle_t item, const char *text) {

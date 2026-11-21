@@ -512,6 +512,9 @@ bool ControlApp::onEvent(const event_message_t *event_msg) {
                 return false;
             }
 
+            /* 新的一次触摸开始：上一次拖动是否触发过右滑返回的标记作废。 */
+            m_slider_swiped = false;
+
             /* 面板下方的关闭区：点一下即回主界面。 */
             if (y >= PANEL_H) {
                 AppFramework::AppManager::getInstance()
@@ -564,6 +567,9 @@ bool ControlApp::onEvent(const event_message_t *event_msg) {
                     applyVolumeFromX(x);
                 }
             }
+            /* 松手之后 ui_input 才判定手势：刚拖完滑条的那一次右滑要被吃掉，
+               标记由随后的 EVENT_UI_SWIPE_RIGHT 分支消费一次。 */
+            m_slider_swiped = true;
             m_drag = DragTarget::NONE;
 
             /* 一次交互结束后才落盘：拖动过程中 setter 不写 NVS。 */
@@ -578,6 +584,15 @@ bool ControlApp::onEvent(const event_message_t *event_msg) {
             AppFramework::AppManager::getInstance()
                 .requestSwitchTo(AppFramework::AppNames::HOME);
             return true;
+
+        case EVENT_UI_SWIPE_RIGHT:
+            /* 滑条本身要横向拖动：往右拖到一半被当成"返回"会很恼人。
+               刚拖完滑条的那次右滑在这里吃掉；其余位置右滑照常回主界面。 */
+            if (m_slider_swiped) {
+                m_slider_swiped = false;
+                return true;
+            }
+            return false;
 
         default:
             return false;

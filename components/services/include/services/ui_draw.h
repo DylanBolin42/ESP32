@@ -162,6 +162,22 @@ ui_item_handle_t ui_draw_text(ui_canvas_handle_t canvas, const ui_text_t *t, con
 esp_err_t ui_draw_text_update(ui_item_handle_t item, const char *text);
 
 /**
+ * @brief 就地移动一个对象（不改内容、不重建对象）
+ *
+ * @details
+ * 传入参数：
+ *   - item: [in] ui_draw_rect() / ui_draw_text() 返回的句柄
+ *   - x / y: [in] 新位置，语义与创建时一致（文本按创建时的 align 解释 x）
+ * 做哪些处理：只改坐标。滚轮与滚动列表每帧靠它重排可见行——
+ *            反复创建/删除标签会持续消耗堆内存，而 set_text + move 不会。
+ * 返回哪些值：
+ *   - ESP_OK: 移动成功
+ *   - ESP_ERR_INVALID_ARG: 句柄为空
+ *   - ESP_ERR_INVALID_STATE: 句柄对应对象已被销毁
+ */
+esp_err_t ui_draw_move(ui_item_handle_t item, int32_t x, int32_t y);
+
+/**
  * @brief 设置对象可见性
  *
  * @details
