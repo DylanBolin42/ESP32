@@ -5,16 +5,22 @@
  * @details
  * 所有绘制都走 ui_draw 原语；计时状态由 TimerService 持有，本文件只做
  * "读状态 → 更新文本" 与 "触摸命中 → 调用服务"。界面文案英文，日志中文。
+ *
+ * 设时长走滚轮浮层：在大字时间区域长按 2 秒创建 3 个 `Apps::UiWheel`
+ * （时/分/秒），Set 写入服务后关闭；浮层对象只在打开时创建一次，关闭时
+ * 通过 ui_draw_reset() 清空并重建底层列表页。
  */
 
 #include "CountdownApp.h"
+
+#include <cstdio>
 
 #include "board_config.h"
 #include "esp_log.h"
 
 static const char *TAG = "COUNTDOWN_APP";
 
-namespace Apps {
+namespace {
 
 /* ---- 布局（屏幕 368 × 448） ---- */
 #define CD_TITLE_Y          18
@@ -25,6 +31,39 @@ namespace Apps {
 #define CD_ROW2_Y           282
 #define CD_ROW2_H           68
 #define CD_HINT_Y           384
+#define CD_HOLD_HINT_Y      404
+
+/* 长按打开滚轮的"大字时间区域"命中矩形 */
+constexpr int32_t kTimeAreaX = 20;
+constexpr int32_t kTimeAreaY = 76;
+constexpr int32_t kTimeAreaW = 328;
+constexpr int32_t kTimeAreaH = 84;
+
+/* ---- 滚轮浮层布局 ---- */
+constexpr int32_t  kPickerTitleY       = 36;
+constexpr int32_t  kPickerColTitleY    = 72;
+constexpr int32_t  kPickerWheelX0      = 40;
+constexpr int32_t  kPickerWheelStep    = 96;
+constexpr int32_t  kPickerWheelW       = 96;
+constexpr int32_t  kPickerWheelY       = 96;
+constexpr int32_t  kPickerWheelH       = 240;
+constexpr int32_t  kPickerWheelRowH    = 48;
+constexpr int32_t  kPickerActionY      = 360;
+constexpr int32_t  kPickerActionH      = 52;
+constexpr int32_t  kPickerActionTextY  = kPickerActionY + (kPickerActionH - 24) / 2;
+constexpr uint32_t kPickerBackdrop     = 0x0B1220;
+constexpr uint32_t kPickerBand         = 0x1F2937;
+
+/** 滚轮条目文本：下标即显示值，两位补零 */
+const char *picker_text_two_digits(void *ctx, int index, char *buf, size_t cap) {
+    (void)ctx;
+    snprintf(buf, cap, "%02d", index);
+    return buf;
+}
+
+} // namespace
+
+namespace Apps {
 
 /**
  * @brief 初始化画布与静态界面
@@ -39,6 +78,14 @@ namespace Apps {
  *   - ESP_FAIL: 画布或界面对象创建失败（画布已回滚）
  */
 esp_err_t CountdownApp::init() {
+    m_picker_open = false;
+    m_drag_wheel  = -1;
+    m_picker_set  = TimerUi::Button{};
+    m_picker_cancel = TimerUi::Button{};
+    for (int i = 0; i < kPickerWheelCount; ++i) {
+        m_picker_wheels[i].destroy();
+    }
+
     m_canvas = ui_service_create_app_canvas(getName());
     if (m_canvas == nullptr) {
         ESP_LOGE(TAG, "申请画布失败");
@@ -64,7 +111,7 @@ esp_err_t CountdownApp::init() {
 }
 
 /**
- * @brief 创建全部界面对象
+ * @brief 创建全部底层界面对象
  *
  * @details
  * 传入参数：无
@@ -88,6 +135,9 @@ esp_err_t CountdownApp::build_ui() {
     m_hint_label = TimerUi::make_label(m_canvas, center_x, CD_HINT_Y, UI_FONT_SMALL,
                                        UI_ALIGN_CENTER, TimerUi::kColorMuted,
                                        "BOOT: start/pause · hold 1s: back");
+    (void)TimerUi::make_label(m_canvas, center_x, CD_HOLD_HINT_Y, UI_FONT_SMALL,
+                              UI_ALIGN_CENTER, TimerUi::kColorMuted,
+                              "Hold the time to set duration");
 
     if (m_title == nullptr || m_time_label == nullptr || m_done_label == nullptr ||
         m_status_label == nullptr || m_hint_label == nullptr) {
@@ -176,14 +226,231 @@ void CountdownApp::toggle_start_pause() {
 }
 
 /**
+ * @brief 打开时长滚轮浮层
+ *
+ * @details
+ * 传入参数：无
+ * 做哪些处理：按当前配置时长换算初始时/分/秒；创建半透明背板、标题、
+ *            3 个滚轮、Hour/Minute/Second 小标题与 Set/Cancel 按钮。
+ *            任一步失败就回滚（关闭浮层并重建底层界面）。
+ * 返回哪些值：无
+ */
+void CountdownApp::open_picker() {
+    if (m_picker_open || m_canvas == nullptr) {
+        return;
+    }
+
+    uint32_t total_s = timer_service_countdown_duration_ms() / 1000u;
+    unsigned hours   = total_s / 3600u;
+    if (hours > 99u) {
+        hours = 99u;
+    }
+    const unsigned minutes = (total_s / 60u) % 60u;
+    const unsigned seconds = total_s % 60u;
+
+    ui_rect_t backdrop = {0, 0, BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT, 0,
+                          kPickerBackdrop, 255};
+    if (ui_draw_rect(m_canvas, &backdrop) == nullptr) {
+        ESP_LOGE(TAG, "创建浮层背板失败");
+        return;
+    }
+
+    const int32_t center_x = BOARD_LCD_WIDTH / 2;
+    (void)TimerUi::make_label(m_canvas, center_x, kPickerTitleY, UI_FONT_TITLE,
+                              UI_ALIGN_CENTER, TimerUi::kColorText, "Set Duration");
+
+    static const char *const kNames[kPickerWheelCount] = {"Hour", "Minute", "Second"};
+    for (int i = 0; i < kPickerWheelCount; ++i) {
+        const int32_t col_x = kPickerWheelX0 + i * kPickerWheelStep;
+        (void)TimerUi::make_label(m_canvas, col_x + kPickerWheelW / 2, kPickerColTitleY,
+                                  UI_FONT_SMALL, UI_ALIGN_CENTER, TimerUi::kColorMuted,
+                                  kNames[i]);
+    }
+
+    const int initial[kPickerWheelCount] = {(int)hours, (int)minutes, (int)seconds};
+    const int counts[kPickerWheelCount] = {100, 60, 60};
+
+    bool ok = true;
+    for (int i = 0; i < kPickerWheelCount; ++i) {
+        UiWheel::Config cfg{};
+        cfg.x            = kPickerWheelX0 + i * kPickerWheelStep;
+        cfg.y            = kPickerWheelY;
+        cfg.w            = kPickerWheelW;
+        cfg.h            = kPickerWheelH;
+        cfg.row_h        = kPickerWheelRowH;
+        cfg.font         = UI_FONT_BODY;
+        cfg.color_active = TimerUi::kColorText;
+        cfg.color_muted  = TimerUi::kColorMuted;
+        cfg.color_band   = kPickerBand;
+        cfg.item_count   = counts[i];
+        cfg.wrap         = true;
+        cfg.text         = picker_text_two_digits;
+        cfg.ctx          = nullptr;
+
+        esp_err_t err = m_picker_wheels[i].create(m_canvas, cfg, initial[i]);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "创建时长滚轮 %d 失败: %s", i, esp_err_to_name(err));
+            ok = false;
+        }
+    }
+
+    if (TimerUi::make_button(m_canvas, &m_picker_set, 16, kPickerActionY, 160,
+                             kPickerActionH, TimerUi::kColorOk, "Set",
+                             UI_FONT_BODY) != ESP_OK ||
+        TimerUi::make_button(m_canvas, &m_picker_cancel, 192, kPickerActionY, 160,
+                             kPickerActionH, TimerUi::kColorButton, "Cancel",
+                             UI_FONT_BODY) != ESP_OK) {
+        ok = false;
+    }
+
+    if (!ok) {
+        ESP_LOGE(TAG, "时长浮层创建失败，已回滚");
+        close_picker();
+        return;
+    }
+
+    m_picker_open = true;
+    m_drag_wheel  = -1;
+    ESP_LOGI(TAG, "打开时长滚轮: %02u:%02u:%02u", hours, minutes, seconds);
+}
+
+/**
+ * @brief 关闭时长滚轮浮层
+ *
+ * @details
+ * 传入参数：无
+ * 做哪些处理：作废滚轮句柄；清空画布（这会销毁浮层与底层界面对象），
+ *            重建底层界面并刷新状态。取消时长修改时也走这里。
+ * 返回哪些值：无
+ */
+void CountdownApp::close_picker() {
+    for (int i = 0; i < kPickerWheelCount; ++i) {
+        m_picker_wheels[i].destroy();
+    }
+    m_picker_set    = TimerUi::Button{};
+    m_picker_cancel = TimerUi::Button{};
+    m_drag_wheel    = -1;
+    m_picker_open   = false;
+
+    if (m_canvas == nullptr) {
+        return;
+    }
+
+    esp_err_t err = ui_draw_reset(m_canvas);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "清空浮层失败: %s", esp_err_to_name(err));
+    }
+
+    /* ui_draw_reset() 释放旧对象，旧句柄必须立即作废。 */
+    m_title = nullptr;
+    m_time_label = nullptr;
+    m_done_label = nullptr;
+    m_status_label = nullptr;
+    m_hint_label = nullptr;
+    m_add_minute = TimerUi::Button{};
+    m_add_ten_seconds = TimerUi::Button{};
+    m_sub_ten_seconds = TimerUi::Button{};
+    m_start = TimerUi::Button{};
+    m_reset = TimerUi::Button{};
+
+    if (build_ui() != ESP_OK) {
+        ESP_LOGE(TAG, "重建底层界面失败");
+        return;
+    }
+
+    /* 新对象是可见/隐藏的初始状态，缓存必须同步。 */
+    m_time_text[0]   = '\0';
+    m_status_text[0] = '\0';
+    m_start_text[0]  = '\0';
+    m_time_visible   = true;
+    m_done_visible   = false;
+    refresh_from_service();
+}
+
+/** @brief 每帧推进三个滚轮（只在浮层打开时调用） */
+void CountdownApp::update_picker() {
+    for (int i = 0; i < kPickerWheelCount; ++i) {
+        m_picker_wheels[i].update();
+    }
+}
+
+/**
+ * @brief 把滚轮选中的时长写入计时服务
+ *
+ * @details
+ * 传入参数：无
+ * 做哪些处理：时*3600 + 分*60 + 秒；全 0 时按 1 秒处理（服务要求
+ *            1..TIMER_SERVICE_COUNTDOWN_MAX_SEC）。写入成功后关闭浮层；
+ *            失败则保留浮层供重试。
+ * 返回哪些值：无
+ */
+void CountdownApp::apply_picker() {
+    const unsigned hours   = (unsigned)m_picker_wheels[0].value();
+    const unsigned minutes = (unsigned)m_picker_wheels[1].value();
+    const unsigned seconds = (unsigned)m_picker_wheels[2].value();
+
+    uint32_t total = hours * 3600u + minutes * 60u + seconds;
+    if (total == 0u) {
+        total = 1u;
+    }
+
+    esp_err_t err = timer_service_countdown_set(total);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "设置倒计时时长失败: %s", esp_err_to_name(err));
+        return;
+    }
+
+    ESP_LOGI(TAG, "倒计时时长已设为 %02u:%02u:%02u", hours, minutes, seconds);
+    close_picker();
+}
+
+void CountdownApp::picker_touch_down(int32_t x, int32_t y) {
+    m_drag_wheel = -1;
+    for (int i = 0; i < kPickerWheelCount; ++i) {
+        if (m_picker_wheels[i].contains(x, y)) {
+            m_picker_wheels[i].on_touch_down(x, y);
+            m_drag_wheel = i;
+            return;
+        }
+    }
+}
+
+void CountdownApp::picker_touch_move(int32_t x, int32_t y) {
+    if (m_drag_wheel >= 0 && m_drag_wheel < kPickerWheelCount) {
+        m_picker_wheels[m_drag_wheel].on_touch_move(x, y);
+    }
+}
+
+void CountdownApp::picker_touch_up(int32_t x, int32_t y) {
+    if (m_drag_wheel >= 0 && m_drag_wheel < kPickerWheelCount) {
+        m_picker_wheels[m_drag_wheel].on_touch_up();
+        m_drag_wheel = -1;
+        return;
+    }
+
+    if (m_picker_set.contains(x, y)) {
+        apply_picker();
+        return;
+    }
+    if (m_picker_cancel.contains(x, y)) {
+        ESP_LOGI(TAG, "取消设置倒计时时长");
+        close_picker();
+    }
+}
+
+/**
  * @brief 每帧更新
  *
  * @details
  * 传入参数：无
- * 做哪些处理：转发到 refresh_from_service()；所有底层调用都是"值变了才写"。
+ * 做哪些处理：浮层打开时推进滚轮动画；随后转发到 refresh_from_service()，
+ *            所有底层调用都是"值变了才写"。
  * 返回哪些值：无
  */
 void CountdownApp::update() {
+    if (m_picker_open) {
+        update_picker();
+    }
     refresh_from_service();
 }
 
@@ -204,8 +471,11 @@ void CountdownApp::draw() {
  * @details
  * 传入参数：
  *   - event_msg: [in] 事件消息
- * 做哪些处理：触摸事件拷贝坐标；抬起时命中按钮并调用服务；BOOT 按下切换
- *            开始/暂停并消费事件。
+ * 做哪些处理：
+ *   - 大字时间区域长按 2 秒打开滚轮浮层；
+ *   - 浮层打开时，DOWN/MOVE/UP 只服务滚轮与 Set/Cancel，底层按钮不响应；
+ *     BOOT 短按被忽略（先关浮层，避免误启动倒计时）；
+ *   - 浮层关闭时，UP 命中按钮并调用服务；BOOT 短按切换开始/暂停。
  * 返回哪些值：
  *   - true: 已消费
  *   - false: 其它事件
@@ -218,17 +488,64 @@ bool CountdownApp::onEvent(const event_message_t *event_msg) {
     ui_touch_payload_t touch{};
 
     switch (event_msg->event_id) {
+        case EVENT_UI_TOUCH_LONG_PRESS: {
+            if (!TimerUi::read_touch_payload(event_msg, &touch)) {
+                return m_picker_open;
+            }
+            if (m_picker_open) {
+                /* 浮层里长按没有额外含义；顺带结束可能挂起的滚轮拖动，
+                   因为长按会抑制本次按压的 TOUCH_UP。 */
+                if (m_drag_wheel >= 0 && m_drag_wheel < kPickerWheelCount) {
+                    m_picker_wheels[m_drag_wheel].on_touch_up();
+                    m_drag_wheel = -1;
+                }
+                return true;
+            }
+            if (touch.x >= kTimeAreaX && touch.x < kTimeAreaX + kTimeAreaW &&
+                touch.y >= kTimeAreaY && touch.y < kTimeAreaY + kTimeAreaH) {
+                open_picker();
+                return true;
+            }
+            return false;
+        }
+
         case EVENT_UI_TOUCH_DOWN:
+            if (!TimerUi::read_touch_payload(event_msg, &touch)) {
+                return m_picker_open;
+            }
+            m_touch_x = touch.x;
+            m_touch_y = touch.y;
+            m_touch_valid = true;
+            if (m_picker_open) {
+                picker_touch_down(touch.x, touch.y);
+            }
+            return true;
+
         case EVENT_UI_TOUCH_MOVE:
-            if (TimerUi::read_touch_payload(event_msg, &touch)) {
-                m_touch_x = touch.x;
-                m_touch_y = touch.y;
-                m_touch_valid = true;
+            if (!TimerUi::read_touch_payload(event_msg, &touch)) {
+                return m_picker_open;
+            }
+            m_touch_x = touch.x;
+            m_touch_y = touch.y;
+            m_touch_valid = true;
+            if (m_picker_open) {
+                picker_touch_move(touch.x, touch.y);
             }
             return true;
 
         case EVENT_UI_TOUCH_UP: {
-            if (!TimerUi::read_touch_payload(event_msg, &touch) || !m_touch_valid) {
+            if (!TimerUi::read_touch_payload(event_msg, &touch)) {
+                m_touch_valid = false;
+                return m_picker_open;
+            }
+
+            if (m_picker_open) {
+                m_touch_valid = false;
+                picker_touch_up(touch.x, touch.y);
+                return true;
+            }
+
+            if (!m_touch_valid) {
                 m_touch_valid = false;
                 return true;
             }
@@ -256,7 +573,12 @@ bool CountdownApp::onEvent(const event_message_t *event_msg) {
 
         case EVENT_KEY_BOOT_UP:
             /* 用"松开"而不是"按下"：按住 800 ms 由 AppManager 当作"回主界面"，
-               否则长按会在离开界面前先悄悄切换一次开始/暂停。 */
+               否则长按会在离开界面前先悄悄切换一次开始/暂停。
+               浮层打开时不切换：用户正在设时长，突然启动倒计时只会造成困惑；
+               先点 Cancel / Set 关闭浮层，再按 BOOT。 */
+            if (m_picker_open) {
+                return true;
+            }
             toggle_start_pause();
             return true;
 
@@ -270,11 +592,19 @@ bool CountdownApp::onEvent(const event_message_t *event_msg) {
  *
  * @details
  * 传入参数：无
- * 做哪些处理：调用 UIService 销毁画布（连带所有子对象），把所有句柄置空。
- *            不触碰 TimerService，计时在界面销毁后继续。
+ * 做哪些处理：作废滚轮句柄，调用 UIService 销毁画布（连带所有子对象），
+ *            把所有句柄置空。不触碰 TimerService，计时在界面销毁后继续。
  * 返回哪些值：无
  */
 void CountdownApp::destroy() {
+    for (int i = 0; i < kPickerWheelCount; ++i) {
+        m_picker_wheels[i].destroy();
+    }
+    m_picker_open = false;
+    m_drag_wheel  = -1;
+    m_picker_set  = TimerUi::Button{};
+    m_picker_cancel = TimerUi::Button{};
+
     if (m_canvas != nullptr) {
         esp_err_t err = ui_service_destroy_app_canvas(m_canvas);
         if (err != ESP_OK) {
