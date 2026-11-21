@@ -1,12 +1,16 @@
 /**
  * @file control_app.cpp
- * @brief 下拉控制中心应用实现（亮度 / 音量 / 电池）
+ * @brief 下拉控制中心应用实现（亮度 / 音量 / 电池 / 蓝牙）
  *
  * @details
  * 线程纪律：本文件的所有 ui_draw_* 调用都发生在 init()/update()/draw() 里，
  * 而这三个入口只由主任务经 AppManager 调用。onEvent() 虽然在 event_bus 的
  * 同步分发中执行，但发布方 ui_input_poll() 同样在主任务上，因此它只改状态
  * 与调用服务，不直接碰绘制对象——脏标志由下一帧 update() 消费。
+ *
+ * 蓝牙功能是本 App 的第二个视图：面板里的 Bluetooth 行切到全屏蓝牙页，
+ * 页面里的蓝牙状态每帧经服务层轮询（服务内部每秒节流），只在状态变化时
+ * 就地更新文本或刷新列表，不在 update() 路径上重建界面。
  */
 
 #include "ControlApp.h"
@@ -19,6 +23,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "services/BatteryService.h"
+#include "services/BleService.h"
 #include "services/DeviceService.h"
 #include "services/SettingsService.h"
 #include "services/ui_events.h"
@@ -67,12 +72,46 @@ constexpr int32_t SLIDER_HIT_TOL_Y   = 24;
 /** 起拖时允许的横向容差 */
 constexpr int32_t SLIDER_HIT_TOL_X   = 12;
 
+/* ---- 面板里的蓝牙入口 ---- */
+constexpr int32_t BT_ROW_X      = 24;
+constexpr int32_t BT_ROW_Y      = 352;
+constexpr int32_t BT_ROW_W      = 320;
+constexpr int32_t BT_ROW_H      = 40;
+constexpr int32_t BT_ROW_RADIUS = 10;
+
+/* ---- 蓝牙全屏页布局 ---- */
+constexpr int32_t BLE_TITLE_Y    = 20;   /**< 页面标题 */
+constexpr int32_t BLE_STATUS_Y   = 54;   /**< 状态行（Off/Scanning/Connecting...） */
+constexpr int32_t BLE_NAME_Y     = 80;   /**< 已连接设备名 */
+constexpr int32_t BLE_BTN_Y      = 100;  /**< Scan/Stop 与 Disconnect 的顶边 */
+constexpr int32_t BLE_BTN_H      = 40;
+constexpr int32_t BLE_SCAN_X     = 24;
+constexpr int32_t BLE_SCAN_W     = 140;
+constexpr int32_t BLE_DISC_X     = 184;
+constexpr int32_t BLE_DISC_W     = 140;
+constexpr int32_t BLE_LIST_X     = 8;
+constexpr int32_t BLE_LIST_Y     = 150;
+constexpr int32_t BLE_LIST_W     = 280;
+constexpr int32_t BLE_LIST_H     = 240;
+constexpr int32_t BLE_ROW_H      = 48;
+constexpr int32_t BLE_VISIBLE    = 5;    /**< 240 / 48 = 5 行 */
+constexpr int32_t BLE_BACK_X     = 296;
+constexpr int32_t BLE_BACK_Y     = 150;
+constexpr int32_t BLE_BACK_W     = 64;
+constexpr int32_t BLE_BACK_H     = 48;
+constexpr int32_t BLE_HINT_Y     = 402;
+
+/** 蓝牙页刷新设备快照的间隔（毫秒）；服务层也已节流，这里再兜底 */
+constexpr uint32_t BLE_DEVICE_REFRESH_MS = 1000;
+
 /* ---- 配色（与 ui_prompt.c 保持一致） ---- */
 constexpr uint32_t COLOR_PANEL  = 0x000000;
 constexpr uint32_t COLOR_TEXT   = 0xFFFFFF;
 constexpr uint32_t COLOR_MUTED  = 0x9CA3AF;
 constexpr uint32_t COLOR_ACCENT = 0x3B82F6;
 constexpr uint32_t COLOR_TRACK  = 0x1F2937;
+constexpr uint32_t COLOR_ROW    = 0x171A20;  /**< 蓝牙设备行底色 */
+constexpr uint32_t COLOR_BUTTON = 0x26303A;  /**< 次级按钮底色 */
 
 /** 电池状态的刷新间隔：PMIC 走 I2C，不该每帧都读 */
 constexpr uint32_t BATTERY_REFRESH_MS = 1000;
@@ -206,13 +245,13 @@ esp_err_t ControlApp::init() {
        本 App 只负责在交互结束时落盘。 */
     m_brightness        = device_service_get_brightness();
     m_volume            = device_service_get_volume();
-    m_drag              = DragTarget::NONE;
-    m_brightness_dirty  = false;
-    m_volume_dirty      = false;
-    m_battery_dirty     = false;
-    m_battery_loaded    = false;
-    m_battery_text[0]   = '\0';
-    m_last_battery_ms   = 0;
+
+    /* 每次进入控制中心都从面板开始；上一轮可能停在蓝牙页。 */
+    m_view = View::PANEL;
+    resetPanelHandles();
+    resetBluetoothHandles();
+    m_bt_state       = ble_service_get_state();
+    m_bt_state_known = true;
 
     esp_err_t err = buildUi();
     if (err != ESP_OK) {
@@ -355,6 +394,33 @@ esp_err_t ControlApp::buildUi() {
         return ESP_FAIL;
     }
 
+    /* ---- 蓝牙入口：整行可点，右侧显示当前状态 ---- */
+    ui_rect_t bt_row =
+        makeRect(BT_ROW_X, BT_ROW_Y, BT_ROW_W, BT_ROW_H, BT_ROW_RADIUS, COLOR_TRACK);
+    if (ui_draw_rect(m_canvas, &bt_row) == nullptr) {
+        ESP_LOGE(TAG, "创建蓝牙入口背景失败");
+        return ESP_FAIL;
+    }
+
+    ui_text_t bt_label =
+        makeText(BT_ROW_X + 12, BT_ROW_Y + 8, UI_FONT_BODY, UI_ALIGN_LEFT, COLOR_TEXT);
+    if (ui_draw_text(m_canvas, &bt_label, "Bluetooth") == nullptr) {
+        ESP_LOGE(TAG, "创建蓝牙入口文字失败");
+        return ESP_FAIL;
+    }
+
+    char bt_status[32];
+    if (ble_service_get_status_text(bt_status, sizeof(bt_status)) != ESP_OK) {
+        snprintf(bt_status, sizeof(bt_status), "Off");
+    }
+    ui_text_t bt_status_style = makeText(BT_ROW_X + BT_ROW_W - 12, BT_ROW_Y + 8,
+                                         UI_FONT_BODY, UI_ALIGN_RIGHT, COLOR_MUTED);
+    m_panel_bt_status = ui_draw_text(m_canvas, &bt_status_style, bt_status);
+    if (m_panel_bt_status == nullptr) {
+        ESP_LOGE(TAG, "创建蓝牙状态文字失败");
+        return ESP_FAIL;
+    }
+
     /* ---- 面板外的关闭区提示 ---- */
     ui_text_t close_style =
         makeText(BOARD_LCD_WIDTH / 2, PANEL_H + 18, UI_FONT_SMALL,
@@ -367,8 +433,351 @@ esp_err_t ControlApp::buildUi() {
     return ESP_OK;
 }
 
+esp_err_t ControlApp::buildBluetoothUi() {
+    /* 调用方已经 ui_draw_reset() 清过画布；这里只作废旧句柄。 */
+    m_list.destroy();
+    m_list_created = false;
+
+    ui_text_t title =
+        makeText(TRACK_X, BLE_TITLE_Y, UI_FONT_TITLE, UI_ALIGN_LEFT, COLOR_TEXT);
+    if (ui_draw_text(m_canvas, &title, "Bluetooth") == nullptr) {
+        ESP_LOGE(TAG, "创建蓝牙页标题失败");
+        return ESP_FAIL;
+    }
+
+    char status[32];
+    if (ble_service_get_status_text(status, sizeof(status)) != ESP_OK) {
+        snprintf(status, sizeof(status), "Off");
+    }
+    ui_text_t status_style =
+        makeText(TRACK_X, BLE_STATUS_Y, UI_FONT_BODY, UI_ALIGN_LEFT, COLOR_TEXT);
+    m_page_status = ui_draw_text(m_canvas, &status_style, status);
+    if (m_page_status == nullptr) {
+        ESP_LOGE(TAG, "创建蓝牙状态行失败");
+        return ESP_FAIL;
+    }
+
+    char conn_name[BLE_SERVICE_NAME_MAX] = {};
+    if (ble_service_get_state() == BLE_SERVICE_CONNECTED) {
+        (void)ble_service_get_connected_name(conn_name, sizeof(conn_name));
+    }
+    ui_text_t name_style =
+        makeText(TRACK_X, BLE_NAME_Y, UI_FONT_SMALL, UI_ALIGN_LEFT, COLOR_MUTED);
+    m_page_conn_name = ui_draw_text(m_canvas, &name_style, conn_name);
+    if (m_page_conn_name == nullptr) {
+        ESP_LOGE(TAG, "创建蓝牙连接名失败");
+        return ESP_FAIL;
+    }
+
+    /* ---- Scan / Stop ---- */
+    ui_rect_t scan_bg =
+        makeRect(BLE_SCAN_X, BLE_BTN_Y, BLE_SCAN_W, BLE_BTN_H, 10, COLOR_ACCENT);
+    if (ui_draw_rect(m_canvas, &scan_bg) == nullptr) {
+        ESP_LOGE(TAG, "创建扫描按钮背景失败");
+        return ESP_FAIL;
+    }
+    const bool scanning = (m_bt_state == BLE_SERVICE_SCANNING);
+    ui_text_t scan_text = makeText(BLE_SCAN_X + BLE_SCAN_W / 2, BLE_BTN_Y + 6,
+                                   UI_FONT_BODY, UI_ALIGN_CENTER, COLOR_TEXT);
+    m_scan_label = ui_draw_text(m_canvas, &scan_text, scanning ? "Stop" : "Scan");
+    if (m_scan_label == nullptr) {
+        ESP_LOGE(TAG, "创建扫描按钮文字失败");
+        return ESP_FAIL;
+    }
+
+    /* ---- Disconnect ---- */
+    ui_rect_t disc_bg =
+        makeRect(BLE_DISC_X, BLE_BTN_Y, BLE_DISC_W, BLE_BTN_H, 10, COLOR_BUTTON);
+    if (ui_draw_rect(m_canvas, &disc_bg) == nullptr) {
+        ESP_LOGE(TAG, "创建断开按钮背景失败");
+        return ESP_FAIL;
+    }
+    ui_text_t disc_text = makeText(BLE_DISC_X + BLE_DISC_W / 2, BLE_BTN_Y + 6,
+                                   UI_FONT_BODY, UI_ALIGN_CENTER, COLOR_TEXT);
+    if (ui_draw_text(m_canvas, &disc_text, "Disconnect") == nullptr) {
+        ESP_LOGE(TAG, "创建断开按钮文字失败");
+        return ESP_FAIL;
+    }
+
+    /* ---- 设备列表 ---- */
+    UiScrollList::Config cfg{};
+    cfg.x                  = BLE_LIST_X;
+    cfg.y                  = BLE_LIST_Y;
+    cfg.w                  = BLE_LIST_W;
+    cfg.h                  = BLE_LIST_H;
+    cfg.row_h              = BLE_ROW_H;
+    cfg.visible_rows       = BLE_VISIBLE;
+    cfg.color_row          = COLOR_ROW;
+    cfg.color_row_selected = COLOR_BUTTON;
+    cfg.color_text         = COLOR_TEXT;
+    cfg.color_text_muted   = COLOR_MUTED;
+    cfg.color_scrollbar    = COLOR_ACCENT;
+    cfg.binder             = &ControlApp::bindDeviceRow;
+    cfg.ctx                = this;
+
+    esp_err_t err = m_list.create(m_canvas, cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "创建设备列表失败: %s", esp_err_to_name(err));
+        return ESP_FAIL;
+    }
+    m_list_created = true;
+    m_list.set_count(0);
+    m_list_count = 0;
+
+    /* ---- Back（放在列表右侧，避免与滚动列表的纵向拖动抢手势） ---- */
+    ui_rect_t back_bg =
+        makeRect(BLE_BACK_X, BLE_BACK_Y, BLE_BACK_W, BLE_BACK_H, 10, COLOR_BUTTON);
+    if (ui_draw_rect(m_canvas, &back_bg) == nullptr) {
+        ESP_LOGE(TAG, "创建返回按钮背景失败");
+        return ESP_FAIL;
+    }
+    ui_text_t back_text = makeText(BLE_BACK_X + BLE_BACK_W / 2, BLE_BACK_Y + 10,
+                                   UI_FONT_BODY, UI_ALIGN_CENTER, COLOR_TEXT);
+    if (ui_draw_text(m_canvas, &back_text, "Back") == nullptr) {
+        ESP_LOGE(TAG, "创建返回按钮文字失败");
+        return ESP_FAIL;
+    }
+
+    ui_text_t hint_style = makeText(BOARD_LCD_WIDTH / 2, BLE_HINT_Y, UI_FONT_SMALL,
+                                    UI_ALIGN_CENTER, COLOR_MUTED);
+    if (ui_draw_text(m_canvas, &hint_style, "Tap a device to connect") == nullptr) {
+        ESP_LOGE(TAG, "创建蓝牙页提示失败");
+        return ESP_FAIL;
+    }
+
+    return ESP_OK;
+}
+
+void ControlApp::enterBluetoothPage() {
+    if (m_canvas == nullptr) {
+        return;
+    }
+
+    resetPanelHandles();
+    esp_err_t err = ui_draw_reset(m_canvas);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "清空画布失败，无法打开蓝牙页: %s", esp_err_to_name(err));
+        enterPanel();
+        return;
+    }
+
+    m_bt_state       = ble_service_get_state();
+    m_bt_state_known = true;
+
+    if (buildBluetoothUi() != ESP_OK) {
+        ESP_LOGE(TAG, "建立蓝牙页失败，返回控制面板");
+        enterPanel();
+        return;
+    }
+
+    m_view = View::BLUETOOTH;
+    refreshDevices(true);
+}
+
+void ControlApp::enterPanel() {
+    if (m_canvas == nullptr) {
+        return;
+    }
+
+    resetBluetoothHandles();
+    esp_err_t err = ui_draw_reset(m_canvas);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "清空画布失败，无法返回控制面板: %s", esp_err_to_name(err));
+        return;
+    }
+
+    m_view           = View::PANEL;
+    m_bt_state       = ble_service_get_state();
+    m_bt_state_known = true;
+
+    if (buildUi() != ESP_OK) {
+        ESP_LOGE(TAG, "重建控制面板失败");
+        return;
+    }
+
+    /* 面板对象是新建的，强制读一次电池，避免显示占位文本。 */
+    refreshBattery(true);
+}
+
+void ControlApp::pollBluetooth() {
+    ble_service_poll();
+
+    const ble_service_state_t state = ble_service_get_state();
+    if (!m_bt_state_known || state != m_bt_state) {
+        m_bt_state       = state;
+        m_bt_state_known = true;
+        updateBluetoothTexts();
+        if (m_view == View::BLUETOOTH) {
+            /* 进入/离开扫描、连接成功/断开都可能改变设备列表。 */
+            refreshDevices(true);
+        }
+    }
+}
+
+void ControlApp::updateBluetoothTexts() {
+    char status[32];
+    if (ble_service_get_status_text(status, sizeof(status)) != ESP_OK) {
+        snprintf(status, sizeof(status), "Off");
+    }
+
+    if (m_panel_bt_status != nullptr) {
+        esp_err_t err = ui_draw_text_update(m_panel_bt_status, status);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "更新面板蓝牙状态失败: %s", esp_err_to_name(err));
+        }
+    }
+
+    if (m_page_status != nullptr) {
+        esp_err_t err = ui_draw_text_update(m_page_status, status);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "更新蓝牙页状态失败: %s", esp_err_to_name(err));
+        }
+    }
+
+    if (m_scan_label != nullptr) {
+        const char *label = (m_bt_state == BLE_SERVICE_SCANNING) ? "Stop" : "Scan";
+        esp_err_t err = ui_draw_text_update(m_scan_label, label);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "更新扫描按钮文字失败: %s", esp_err_to_name(err));
+        }
+    }
+
+    if (m_page_conn_name != nullptr) {
+        char name[BLE_SERVICE_NAME_MAX] = {};
+        if (m_bt_state == BLE_SERVICE_CONNECTED) {
+            (void)ble_service_get_connected_name(name, sizeof(name));
+        }
+        esp_err_t err = ui_draw_text_update(m_page_conn_name, name);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "更新连接设备名失败: %s", esp_err_to_name(err));
+        }
+    }
+}
+
+void ControlApp::refreshDevices(bool force) {
+    if (!m_list_created) {
+        return;
+    }
+
+    const uint32_t now = nowMs();
+    if (!force && (now - m_last_device_refresh_ms) < BLE_DEVICE_REFRESH_MS) {
+        return;
+    }
+    m_last_device_refresh_ms = now;
+
+    ble_service_device_t next[kMaxDevices] = {};
+    size_t count = 0;
+    esp_err_t err = ble_service_get_scan_results(next, kMaxDevices, &count);
+    if (err != ESP_OK) {
+        return;
+    }
+
+    bool changed = (count != m_device_count);
+    for (size_t i = 0; !changed && i < count; i++) {
+        if (next[i].addr_type != m_devices[i].addr_type ||
+            next[i].rssi != m_devices[i].rssi ||
+            memcmp(next[i].addr, m_devices[i].addr, sizeof(next[i].addr)) != 0 ||
+            strcmp(next[i].name, m_devices[i].name) != 0) {
+            changed = true;
+        }
+    }
+    if (!changed) {
+        return;
+    }
+
+    memcpy(m_devices, next, count * sizeof(next[0]));
+    m_device_count = count;
+
+    if (static_cast<int>(count) != m_list_count) {
+        m_list.set_count(static_cast<int>(count));
+        m_list_count = static_cast<int>(count);
+    } else if (count > 0) {
+        /* 条目数没变但内容变了（例如扫描响应补上了名称、RSSI 更新）。
+           UiScrollList 没有暴露 invalidate，set_count() 只在数量变化时置脏；
+           这里用 +1 / 回原值强制它重排一次。中间态不会被布局（同一帧内
+           两次调用之后才 update），滚动偏移也不会被改动。 */
+        m_list.set_count(static_cast<int>(count) + 1);
+        m_list.set_count(static_cast<int>(count));
+    }
+}
+
+void ControlApp::bindDeviceRow(void *ctx, int index, char *primary, size_t primary_cap,
+                               char *secondary, size_t secondary_cap) {
+    if (primary != nullptr && primary_cap > 0) {
+        primary[0] = '\0';
+    }
+    if (secondary != nullptr && secondary_cap > 0) {
+        secondary[0] = '\0';
+    }
+
+    ControlApp *self = static_cast<ControlApp *>(ctx);
+    if (self == nullptr || index < 0 ||
+        static_cast<size_t>(index) >= self->m_device_count) {
+        return;
+    }
+
+    const ble_service_device_t &dev = self->m_devices[index];
+    if (primary != nullptr && primary_cap > 0) {
+        snprintf(primary, primary_cap, "%s",
+                 (dev.name[0] != '\0') ? dev.name : "(unnamed)");
+    }
+    if (secondary != nullptr && secondary_cap > 0) {
+        /* 地址是小端：显示地址的末尾 4 位 = addr[1]:addr[0]。 */
+        snprintf(secondary, secondary_cap, "%02X:%02X  %d dBm",
+                 (unsigned)dev.addr[1], (unsigned)dev.addr[0], (int)dev.rssi);
+    }
+}
+
+bool ControlApp::inRect(int32_t x, int32_t y, int32_t rx, int32_t ry,
+                        int32_t rw, int32_t rh) {
+    return x >= rx && x < (rx + rw) && y >= ry && y < (ry + rh);
+}
+
+void ControlApp::resetPanelHandles() {
+    m_brightness_value = nullptr;
+    m_brightness_fill  = nullptr;
+    m_volume_value     = nullptr;
+    m_volume_fill      = nullptr;
+    m_battery_value    = nullptr;
+    m_panel_bt_status  = nullptr;
+
+    m_drag              = DragTarget::NONE;
+    m_slider_swiped     = false;
+    m_consume_panel_swipe = false;
+    m_brightness_dirty  = false;
+    m_volume_dirty      = false;
+    m_battery_dirty     = false;
+    m_battery_loaded    = false;
+    m_battery_text[0]   = '\0';
+    m_last_battery_ms   = 0;
+}
+
+void ControlApp::resetBluetoothHandles() {
+    m_list.destroy();
+    m_list_created = false;
+    m_list_count   = 0;
+
+    m_page_status    = nullptr;
+    m_page_conn_name = nullptr;
+    m_scan_label     = nullptr;
+
+    m_device_count          = 0;
+    m_last_device_refresh_ms = 0;
+}
+
 void ControlApp::update() {
     if (m_canvas == nullptr) {
+        return;
+    }
+
+    /* 蓝牙状态轮询：服务内部每秒节流，状态变化时才更新文本/快照。 */
+    pollBluetooth();
+
+    if (m_view == View::BLUETOOTH) {
+        if (m_bt_state == BLE_SERVICE_SCANNING) {
+            refreshDevices(false);
+        }
+        (void)m_list.update();
         return;
     }
 
@@ -413,6 +822,11 @@ void ControlApp::draw() {
 }
 
 void ControlApp::refreshBattery(bool force) {
+    /* 蓝牙页里电池文本对象已随面板一起销毁；没有句柄就不要更新。 */
+    if (m_battery_value == nullptr) {
+        return;
+    }
+
     const uint32_t now = nowMs();
     if (!force && m_battery_loaded &&
         (now - m_last_battery_ms) < BATTERY_REFRESH_MS) {
@@ -504,6 +918,91 @@ bool ControlApp::onEvent(const event_message_t *event_msg) {
         return false;
     }
 
+    /* ---- 蓝牙全屏页 ---- */
+    if (m_view == View::BLUETOOTH) {
+        switch (event_msg->event_id) {
+            case EVENT_UI_TOUCH_DOWN: {
+                int32_t x = 0;
+                int32_t y = 0;
+                if (!readTouch(event_msg, &x, &y)) {
+                    return true;
+                }
+
+                if (inRect(x, y, BLE_BACK_X, BLE_BACK_Y, BLE_BACK_W, BLE_BACK_H)) {
+                    /* 右滑手势在松手后才发；标记让面板吃掉随之而来的那一次。 */
+                    m_consume_panel_swipe = true;
+                    enterPanel();
+                    return true;
+                }
+
+                if (inRect(x, y, BLE_SCAN_X, BLE_BTN_Y, BLE_SCAN_W, BLE_BTN_H)) {
+                    esp_err_t err;
+                    if (m_bt_state == BLE_SERVICE_SCANNING) {
+                        err = ble_service_stop_scan();
+                    } else {
+                        err = ble_service_start_scan();
+                    }
+                    if (err != ESP_OK) {
+                        ESP_LOGW(TAG, "切换扫描状态失败: %s", esp_err_to_name(err));
+                    }
+                    pollBluetooth();
+                    return true;
+                }
+
+                if (inRect(x, y, BLE_DISC_X, BLE_BTN_Y, BLE_DISC_W, BLE_BTN_H)) {
+                    esp_err_t err = ble_service_disconnect();
+                    if (err != ESP_OK) {
+                        ESP_LOGW(TAG, "断开蓝牙失败: %s", esp_err_to_name(err));
+                    }
+                    pollBluetooth();
+                    return true;
+                }
+
+                if (m_list.contains(x, y)) {
+                    m_list.on_touch_down(x, y);
+                }
+                /* 蓝牙页是整屏的：其余空白区域也消费，不给默认路由留歧义。 */
+                return true;
+            }
+
+            case EVENT_UI_TOUCH_MOVE: {
+                int32_t x = 0;
+                int32_t y = 0;
+                if (readTouch(event_msg, &x, &y)) {
+                    m_list.on_touch_move(x, y);
+                }
+                return true;
+            }
+
+            case EVENT_UI_TOUCH_UP: {
+                m_list.on_touch_up();
+                const int tap = m_list.take_tap_index();
+                if (tap >= 0 && static_cast<size_t>(tap) < m_device_count) {
+                    esp_err_t err = ble_service_connect(&m_devices[tap]);
+                    if (err != ESP_OK) {
+                        ESP_LOGW(TAG, "连接蓝牙设备失败: %s", esp_err_to_name(err));
+                    }
+                    pollBluetooth();
+                }
+                return true;
+            }
+
+            case EVENT_UI_SWIPE_RIGHT:
+            case EVENT_KEY_BOOT_UP:
+                /* 两级返回：先回控制面板，而不是直接回主界面。 */
+                enterPanel();
+                return true;
+
+            case EVENT_UI_SWIPE_DOWN:
+                /* 蓝牙页里下拉不关闭，避免误触把用户送回 home。 */
+                return true;
+
+            default:
+                return false;
+        }
+    }
+
+    /* ---- 控制面板 ---- */
     switch (event_msg->event_id) {
         case EVENT_UI_TOUCH_DOWN: {
             int32_t x = 0;
@@ -514,11 +1013,18 @@ bool ControlApp::onEvent(const event_message_t *event_msg) {
 
             /* 新的一次触摸开始：上一次拖动是否触发过右滑返回的标记作废。 */
             m_slider_swiped = false;
+            m_consume_panel_swipe = false;
 
             /* 面板下方的关闭区：点一下即回主界面。 */
             if (y >= PANEL_H) {
                 AppFramework::AppManager::getInstance()
                     .requestSwitchTo(AppFramework::AppNames::HOME);
+                return true;
+            }
+
+            /* 蓝牙入口整行可点，进入本 App 的第二个视图。 */
+            if (inRect(x, y, BT_ROW_X, BT_ROW_Y, BT_ROW_W, BT_ROW_H)) {
+                enterBluetoothPage();
                 return true;
             }
 
@@ -586,6 +1092,11 @@ bool ControlApp::onEvent(const event_message_t *event_msg) {
             return true;
 
         case EVENT_UI_SWIPE_RIGHT:
+            /* 刚从蓝牙页点 Back 回来：这一次右滑是那次按压的尾巴，吃掉。 */
+            if (m_consume_panel_swipe) {
+                m_consume_panel_swipe = false;
+                return true;
+            }
             /* 滑条本身要横向拖动：往右拖到一半被当成"返回"会很恼人。
                刚拖完滑条的那次右滑在这里吃掉；其余位置右滑照常回主界面。 */
             if (m_slider_swiped) {
@@ -600,6 +1111,9 @@ bool ControlApp::onEvent(const event_message_t *event_msg) {
 }
 
 void ControlApp::destroy() {
+    /* 列表句柄先作废；LVGL 对象随画布一起销毁。 */
+    resetBluetoothHandles();
+
     if (m_canvas != nullptr) {
         esp_err_t err = ui_service_destroy_app_canvas(m_canvas);
         if (err != ESP_OK) {
@@ -608,19 +1122,11 @@ void ControlApp::destroy() {
         m_canvas = nullptr;
     }
 
-    m_brightness_value  = nullptr;
-    m_brightness_fill   = nullptr;
-    m_volume_value      = nullptr;
-    m_volume_fill       = nullptr;
-    m_battery_value     = nullptr;
+    resetPanelHandles();
 
-    m_drag              = DragTarget::NONE;
-    m_brightness_dirty  = false;
-    m_volume_dirty      = false;
-    m_battery_dirty     = false;
-    m_battery_loaded    = false;
-    m_battery_text[0]   = '\0';
-    m_last_battery_ms   = 0;
+    m_view           = View::PANEL;
+    m_bt_state       = BLE_SERVICE_OFF;
+    m_bt_state_known = false;
 }
 
 }  // namespace Apps
