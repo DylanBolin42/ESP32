@@ -33,6 +33,12 @@ Flashing from `build/`: `python -m esptool --chip esp32s3 -p /dev/ttyACM0 --befo
 
 There is **no linter**. Two host test suites exist: `components/mkek/host_test/run.sh` and `components/ctap2/host_test/run.sh`. Firmware verification is otherwise done by flashing and reading logs. Build-time defaults live in `sdkconfig.defaults` (the USB HID variant overlays `sdkconfig.hid`).
 
+## Overridden ESP-IDF component: `components/fatfs`
+
+`components/fatfs/` is a copy of ESP-IDF v5.5's `components/fatfs`; a project component with the same name takes precedence over the IDF one, so `$IDF_PATH` stays untouched. The only functional change is `FF_FS_EXFAT 0 → 1` in `src/ffconf.h` — ESP-IDF hardcodes it off and has no Kconfig switch, which makes every factory-formatted card larger than 32 GB (exFAT) fail with `FR_NO_FILESYSTEM (13)`.
+
+Two `sdkconfig.defaults` entries are required by that override: `CONFIG_FATFS_USE_LABEL=y` (the exFAT directory walk references `FF_USE_LABEL` in a normal C expression, so an unset symbol breaks the build) and `CONFIG_FATFS_API_ENCODING_UTF_8=y` (the OEM code page turns CJK directory names into `?`, and `opendir` then fails with `EINVAL`). Upgrade steps and the exFAT patent caveat are in `components/fatfs/README.md`; when bumping ESP-IDF, re-copy the component and re-apply the one-line change.
+
 ## Layering (hard constraint — enforced by convention, not tooling)
 
 ```

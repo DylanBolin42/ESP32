@@ -264,3 +264,8 @@ DMA 最大空闲块只剩 31 KB，整屏单笔传输每帧都返回 `ESP_ERR_NO_
   所以不必打开一次控制中心才生效。
 - **SD 卡不是必需品**：未插卡时 `MusicService` 初始化仍返回成功，界面显示
   `"No SD card"`，其它功能不受影响。
+- **SD 卡支持 FAT32 与 exFAT**：项目复制了 ESP-IDF 的 `fatfs` 组件到
+  `components/fatfs/` 并打开 `FF_FS_EXFAT`（上游固定为 0，且无 Kconfig 开关）。
+  出厂 64 GB 以上的卡普遍是 exFAT，不开启时挂载返回 `FR_NO_FILESYSTEM(13)`。
+  文件名编码设为 UTF-8，否则中文目录名会变成 `?` 而无法扫描。为什么整份复制、
+  如何随 IDF 升级、许可与专利注意事项见 `components/fatfs/README.md`。
