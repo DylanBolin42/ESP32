@@ -30,9 +30,10 @@ esp_err_t hal_init_all(void) {
         ESP_LOGW(TAG, "触摸 HAL 初始化失败，触摸将不可用");
     }
 
+    /* 音频失败只告警。本机的主职责是 FIDO2 认证器，喇叭或 codec 坏掉不该让
+       设备连登录都做不了；播放器分支会在自己那层报"音频不可用"。 */
     if (audio_hal_init() != ESP_OK) {
-        ESP_LOGE(TAG, "音频 HAL 初始化失败！");
-        return ESP_FAIL;
+        ESP_LOGW(TAG, "音频 HAL 初始化失败，播放功能不可用");
     }
 
     if (button_hal_init() != ESP_OK) {
@@ -40,14 +41,24 @@ esp_err_t hal_init_all(void) {
         return ESP_FAIL;
     }
 
+    /* RTC 失败只告警：走时不可用，但认证器照常工作。时钟界面会显示"未校准"。 */
     if (rtc_hal_init() != ESP_OK) {
-        ESP_LOGE(TAG, "RTC HAL 初始化失败！");
-        return ESP_FAIL;
+        ESP_LOGW(TAG, "RTC HAL 初始化失败，时间不可用");
     }
 
+    /* PMIC 读不到也只告警：电量显示为 "--"，其余功能不受影响。 */
     if (battery_hal_init() != ESP_OK) {
-        ESP_LOGE(TAG, "电池 HAL 初始化失败！");
-        return ESP_FAIL;
+        ESP_LOGW(TAG, "电池 HAL 初始化失败，电量不可用");
+    }
+
+    /* IMU 失败只告警：尘埃动画退化为固定重力方向，不影响其它界面。 */
+    if (imu_hal_init() != ESP_OK) {
+        ESP_LOGW(TAG, "IMU HAL 初始化失败，重力感应不可用");
+    }
+
+    /* SD 卡失败只告警：没插卡是正常状态，播放器会提示"未检测到 SD 卡"。 */
+    if (storage_hal_init() != ESP_OK) {
+        ESP_LOGW(TAG, "存储 HAL 初始化失败，SD 卡不可用");
     }
 
     ESP_LOGI(TAG, "全部 HAL 接口初始化完成。");

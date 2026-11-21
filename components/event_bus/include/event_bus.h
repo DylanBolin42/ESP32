@@ -20,8 +20,18 @@ extern "C" {
 /* ========================================================================= */
 #define EVENT_SYS_BOOT_COMPLETE         0x0001  /**< 系统引导及全服务初始化完成事件 */
 #define EVENT_KEY_PRESSED               0x0010  /**< 物理按键 (BOOT / Power) 按下事件 */
+#define EVENT_KEY_BOOT_DOWN             0x0011  /**< BOOT 按键按下（去抖后的按下沿，无载荷） */
+#define EVENT_KEY_BOOT_UP               0x0012  /**< BOOT 按键松开（去抖后的松开沿，无载荷） */
+#define EVENT_KEY_BOOT_LONG             0x0013  /**< BOOT 按键长按（按住满 800 ms 只发一次，无载荷） */
 #define EVENT_BATTERY_UPDATE            0x0020  /**< PMIC 电池电量或充电状态变更事件 */
 #define EVENT_RTC_TICK                  0x0030  /**< RTC 硬件秒/分 Tick 更新事件 */
+#define EVENT_UI_SWIPE_DOWN             0x0040  /**< 从屏幕顶部下拉手势（无载荷） */
+#define EVENT_UI_SWIPE_UP               0x0041  /**< 从屏幕底部上滑手势（无载荷） */
+#define EVENT_UI_TOUCH_DOWN             0x0042  /**< 手指按下（载荷 ui_touch_payload_t） */
+#define EVENT_UI_TOUCH_MOVE             0x0043  /**< 手指移动（载荷 ui_touch_payload_t，坐标有变化才发） */
+#define EVENT_UI_TOUCH_UP               0x0044  /**< 手指抬起（载荷 ui_touch_payload_t，坐标为抬起点） */
+#define EVENT_SECURITY_PROMPT_SHOWN     0x0100  /**< 安全确认弹窗已真正显示（无载荷） */
+#define EVENT_SECURITY_PROMPT_HIDDEN    0x0101  /**< 安全确认弹窗已关闭（无载荷） */
 #define EVENT_NOTIFICATION_POSTED       0x0200  /**< 全局系统通知发布事件 */
 #define EVENT_NETWORK_CONNECTED         0x0300  /**< 网络 (WiFi/BLE) 连接建立事件 */
 

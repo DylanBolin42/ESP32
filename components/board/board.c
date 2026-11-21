@@ -42,10 +42,11 @@ esp_err_t board_init(void) {
         return i2c_ret;
     }
 
-    // Step 2: 初始化 AXP2101 PMIC 并开启板载 3.3V 电源轨
+    // Step 2: 初始化 AXP2101 PMIC（只读：电量、充电状态、VBUS）
+    // 失败不阻断启动：显示与触摸的供电由 TCA9554 控制，本板不通过 PMIC 配电源轨，
+    // PMIC 不应答时丢掉的只是控制中心里的电量读数，整机照常可用。
     if (axp2101_init() != ESP_OK) {
-        ESP_LOGE(TAG, "AXP2101 PMIC 初始化失败！");
-        return ESP_FAIL;
+        ESP_LOGW(TAG, "AXP2101 PMIC 初始化失败——电量显示将不可用，其余功能继续启动");
     }
 
     ESP_LOGI(TAG, "板级 BSP 初始化完成。");

@@ -21,3 +21,11 @@ esp_err_t rtc_hal_get_time(rtc_time_t *time) {
 esp_err_t rtc_hal_set_time(const rtc_time_t *time) {
     return pcf85063_write_time(time);
 }
+
+esp_err_t rtc_hal_get_time_checked(rtc_time_t *time, bool *oscillator_stopped) {
+    return pcf85063_read_time_checked(time, oscillator_stopped);
+}
+
+bool rtc_hal_is_ready(void) {
+    return pcf85063_is_ready();
+}

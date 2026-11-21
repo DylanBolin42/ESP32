@@ -16,6 +16,7 @@
 #include "services/UIService.h"
 #include "services/ui_prompt.h"
 #include "board_config.h"
+#include "event_bus.h"
 #include "esp_log.h"
 #include "lvgl.h"
 
@@ -65,6 +66,9 @@ static ui_security_decision_t s_decision = UI_SECURITY_DECISION_NONE;
 /* ---- 界面对象（只在主任务访问） ---- */
 static lv_obj_t              *s_base_screen;
 static lv_obj_t              *s_prompt_screen;
+/* 确认弹窗是否在屏上。只在弹窗创建/销毁处更新；结果反馈页不算弹窗。
+   会被 CTAP2 工作线程与按键/手势服务读取，因此用 volatile。 */
+static volatile bool          s_prompt_active;
 static lv_obj_t              *s_ring_layer;          /* 自定义绘制层 */
 static lv_point_precise_t     s_path[RING_PATH_MAX]; /* 圆角矩形中心线采样点 */
 static uint32_t               s_path_n;
@@ -80,6 +84,10 @@ static lv_obj_t              *s_result_screen;
 static lv_obj_t              *s_result_bar;
 static uint32_t               s_result_deadline_ms;
 static uint32_t               s_result_color;
+
+/* 定义在文件后部（ui_prompt_is_active 之后），这里先声明以便 prompt_create
+   与 ui_prompt_update 使用。 */
+static void set_prompt_active(bool active);
 
 /**
  * @brief 往路径里追加一条直线段
@@ -207,7 +215,13 @@ static void ring_draw_cb(lv_event_t *e) {
  * 返回哪些值：无
  */
 static void prompt_create(const ui_security_prompt_t *p) {
+    set_prompt_active(false);
+
     s_prompt_screen = lv_obj_create(NULL);
+    if (s_prompt_screen == NULL) {
+        ESP_LOGE(TAG, "弹窗屏幕创建失败（内存不足），本次仅依靠 BOOT 键确认");
+        return;
+    }
     lv_obj_remove_style_all(s_prompt_screen);
     lv_obj_set_style_bg_color(s_prompt_screen, lv_color_hex(COLOR_BG), 0);
     lv_obj_set_style_bg_opa(s_prompt_screen, LV_OPA_COVER, 0);
@@ -279,6 +293,7 @@ static void prompt_create(const ui_security_prompt_t *p) {
     s_deadline_ms = lv_tick_get() + s_total_ms;
 
     lv_screen_load(s_prompt_screen);
+    set_prompt_active(true);
     ESP_LOGI(TAG, "弹窗已显示：%s，用户 %s，超时 %u ms",
              p->rp_id, p->has_user_name ? p->user_name : "(无)", (unsigned)p->timeout_ms);
 }
@@ -482,6 +497,38 @@ esp_err_t ui_prompt_init(void) {
     return ESP_OK;
 }
 
+bool ui_prompt_is_active(void) {
+    return s_prompt_active;
+}
+
+/**
+ * @brief 更新弹窗活跃标志，并在状态变化时广播事件
+ *
+ * @details
+ * 传入参数：
+ *   - active: [in] true 表示弹窗此刻在屏幕上
+ * 做哪些处理：只在状态真正变化时发布 EVENT_SECURITY_PROMPT_SHOWN/HIDDEN。
+ *            BOOT 路由与手势识别都靠这条事件判断"这次输入归谁"，它们不直接
+ *            查询 UIService——服务之间只允许通过事件总线通信。
+ * 返回哪些值：无
+ */
+static void set_prompt_active(bool active) {
+    if (s_prompt_active == active) {
+        return;
+    }
+    s_prompt_active = active;
+    esp_err_t err = event_bus_publish(active ? EVENT_SECURITY_PROMPT_SHOWN
+                                             : EVENT_SECURITY_PROMPT_HIDDEN,
+                                      0x0004, NULL, 0);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "发布弹窗状态事件失败: %s", esp_err_to_name(err));
+    }
+}
+
+struct _lv_obj_t *ui_prompt_get_base_screen(void) {
+    return (struct _lv_obj_t *)s_base_screen;
+}
+
 void ui_prompt_update(void) {
     bool show = false;
     bool dismiss = false;
@@ -500,6 +547,7 @@ void ui_prompt_update(void) {
         lv_obj_delete(s_prompt_screen);
         s_prompt_screen = NULL;
         s_ring_layer = NULL;
+        set_prompt_active(false);
         ESP_LOGI(TAG, "弹窗已关闭");
     }
 
@@ -509,6 +557,7 @@ void ui_prompt_update(void) {
             lv_obj_delete(s_prompt_screen);
             s_prompt_screen = NULL;
             s_ring_layer = NULL;
+            set_prompt_active(false);
         }
         prompt_create(&p);
     }

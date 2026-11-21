@@ -17,6 +17,18 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 # CONFIG_ESP_CONSOLE_UART_DEFAULT is not set
 CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
 
+# ---- 主任务栈：加大到 12 KB ----
+#
+# IDF 默认只有 3584 字节，而本固件的 UI 全部跑在主任务上：ui_service_update()
+# 里是 LVGL 的 lv_timer_handler()，App 的 init()/update()/draw() 也在同一条栈上
+# 创建和更新控件（lv_label_create、字体、像素层刷新）。实机验证时 3584 字节在
+# 切到 home 界面、创建尘埃像素层之后直接 stack overflow，设备复位循环。
+#
+# 12 KB 是实测跑通整屏绘制与七个 App 切换的值（留了余量）；USB HID 变体此前
+# 单独把它设成 8192，正是同一个原因。放到基线里两个变体共用，避免再出现
+# "某种构建能跑、另一种一开机就复位"。
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=12288
+
 # ---- 分区表：改用自定义的 ----
 #
 # IDF 默认的单应用分区表里没有位置放"日志镜像"和"崩溃转储"，而这两样恰恰是
@@ -72,3 +84,18 @@ CONFIG_COMPILER_OPTIMIZATION_PERF=y
 #
 # 界面文案统一英文，不启用 CJK 字体（内置 CJK 字体约 500 KB）。
 # 唯一非拉丁字形是拒绝状态的手势图标，见 services/ui_font_reject_64.c。
+
+# ---- FATFS 长文件名 ----
+#
+# SD 卡里的文件由用户从电脑拷入，文件名普遍超过 8.3 短名限制；关掉长文件名会让
+# 上层的文件扫描看不到大多数文件。ESP-IDF v5.5 里这项不是布尔开关，而是 choice
+# FATFS_LONG_FILENAMES（NONE / HEAP / STACK），实际生效的是所选分支的符号；
+# 不存在 CONFIG_FATFS_LONG_FILENAMES 这个 Kconfig 符号，写它只会被忽略。
+# 选 HEAP 而不是 STACK：255 字节的长名缓冲不占任务栈，避免压穿小栈任务。
+CONFIG_FATFS_LFN_HEAP=y
+# CONFIG_FATFS_LFN_NONE is not set
+# CONFIG_FATFS_LFN_STACK is not set
+
+# 最长文件名长度。255 是 FAT 规范上限，也是该选项的默认值与取值范围上限；
+# 显式写出是为了让“支持最长文件名”这件事在配置里可查，而不是依赖默认值。
+CONFIG_FATFS_MAX_LFN=255

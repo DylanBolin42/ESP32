@@ -9,10 +9,15 @@
 #include "services/NotificationService.h"
 #include "services/BatteryService.h"
 #include "services/RTCService.h"
+#include "services/ButtonService.h"
+#include "services/ui_input.h"
+#include "services/ui_prompt.h"
+#include "services/ui_draw.h"
 #include "event_bus.h"
 #include "hal_layer/hal.h"
 #include "lvgl_adapter.h"
-#include "services/ui_prompt.h"
+#include "board_config.h"
+#include "lvgl.h"
 #include "esp_log.h"
 
 static const char *TAG = "SERVICES";
@@ -20,6 +25,19 @@ static const char *TAG = "SERVICES";
 /* ========================================================================= */
 /*                          内部状态变量                                     */
 /* ========================================================================= */
+
+/* App 画布登记表：容量 8，用于校验句柄与避免同一 App 叠出多张全屏画布。
+   只在主任务访问（ui_service_update 路径），因此不需要加锁。 */
+#define UI_CANVAS_MAX       8
+#define UI_CANVAS_NAME_MAX  32
+
+typedef struct {
+    lv_obj_t *obj;                          /**< NULL 表示该槽位空闲 */
+    char      app_name[UI_CANVAS_NAME_MAX]; /**< 创建者名称，用于复用与日志 */
+} ui_canvas_entry_t;
+
+static ui_canvas_entry_t s_canvases[UI_CANVAS_MAX];
+
 /* ========================================================================= */
 /*                          UIService 实现                                   */
 /* ========================================================================= */
@@ -57,6 +75,12 @@ esp_err_t ui_service_init(void) {
 }
 
 esp_err_t ui_service_update(void) {
+    /* 触摸控制器每帧只读一次：ui_input_poll() 先刷新 touch_hal 的缓存，
+       lvgl_adapter_tick() 里的 LVGL 输入回调只读缓存，不再走 I2C。
+       button_service_poll() 同样在主任务上按 ~10 ms 节拍做去抖与边沿检测。 */
+    ui_input_poll();
+    button_service_poll();
+
     lvgl_adapter_tick();
     ui_prompt_update();
     return ESP_OK;
@@ -72,14 +96,86 @@ esp_err_t ui_service_show_toast(const char *title, const char *message,
 
 ui_canvas_handle_t ui_service_create_app_canvas(const char *app_name) {
     if (!app_name) return NULL;
-    ESP_LOGI(TAG, "[UIService] 正在为 App 创建画布: %s", app_name);
-    return (ui_canvas_handle_t)(void *)app_name;
+
+    /* 同一 App 已经有画布时复用旧句柄：AppManager::switchToApp() 会先
+       destroy() 再 init()，但重复 init() 不应在本已全屏的黑底上再叠一张。 */
+    for (int i = 0; i < UI_CANVAS_MAX; i++) {
+        if (s_canvases[i].obj != NULL &&
+            strncmp(s_canvases[i].app_name, app_name, UI_CANVAS_NAME_MAX) == 0) {
+            ESP_LOGW(TAG, "[UIService] App '%s' 的画布已存在，复用旧句柄", app_name);
+            return (ui_canvas_handle_t)s_canvases[i].obj;
+        }
+    }
+
+    /* 必须挂在 ui_prompt 的底屏上：弹窗显示时 lv_screen_active() 是弹窗，
+       画布挂上去会随弹窗一起被销毁。 */
+    lv_obj_t *base = (lv_obj_t *)ui_prompt_get_base_screen();
+    if (base == NULL) {
+        ESP_LOGE(TAG, "[UIService] 底屏尚未就绪，无法为 App 创建画布: %s", app_name);
+        return NULL;
+    }
+
+    int slot = -1;
+    for (int i = 0; i < UI_CANVAS_MAX; i++) {
+        if (s_canvases[i].obj == NULL) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        ESP_LOGE(TAG, "[UIService] 画布登记表已满（上限 %d），无法为 App 创建画布: %s",
+                 UI_CANVAS_MAX, app_name);
+        return NULL;
+    }
+
+    lv_obj_t *canvas = lv_obj_create(base);
+    if (canvas == NULL) {
+        ESP_LOGE(TAG, "[UIService] LVGL 画布对象创建失败: %s", app_name);
+        return NULL;
+    }
+
+    /* 全屏、纯黑、无边框、无滚动、无内边距：去掉主题给的默认样式后逐项设定。 */
+    lv_obj_remove_style_all(canvas);
+    lv_obj_set_pos(canvas, 0, 0);
+    lv_obj_set_size(canvas, BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT);
+    lv_obj_set_style_bg_color(canvas, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(canvas, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(canvas, 0, 0);
+    lv_obj_set_style_radius(canvas, 0, 0);
+    lv_obj_set_style_pad_all(canvas, 0, 0);
+    lv_obj_set_scrollable(canvas, false);
+
+    s_canvases[slot].obj = canvas;
+    strncpy(s_canvases[slot].app_name, app_name, UI_CANVAS_NAME_MAX - 1);
+    s_canvases[slot].app_name[UI_CANVAS_NAME_MAX - 1] = '\0';
+
+    ESP_LOGI(TAG, "[UIService] 已为 App 创建全屏画布: %s（槽位 %d）", app_name, slot);
+    return (ui_canvas_handle_t)canvas;
 }
 
 esp_err_t ui_service_destroy_app_canvas(ui_canvas_handle_t canvas) {
     if (!canvas) return ESP_ERR_INVALID_ARG;
-    ESP_LOGI(TAG, "[UIService] 正在销毁 App 画布");
-    return ESP_OK;
+
+    for (int i = 0; i < UI_CANVAS_MAX; i++) {
+        if (s_canvases[i].obj == (lv_obj_t *)canvas) {
+            ESP_LOGI(TAG, "[UIService] 销毁 App 画布: %s", s_canvases[i].app_name);
+            /* 先释放本模块分配的像素层缓冲区（LVGL 只删对象，不会释放外部缓冲），
+               再删除画布对象树。 */
+            ui_draw_canvas_cleanup(canvas);
+            lv_obj_delete(s_canvases[i].obj);
+            s_canvases[i].obj = NULL;
+            s_canvases[i].app_name[0] = '\0';
+            return ESP_OK;
+        }
+    }
+
+    /* 不在登记表里的句柄不是本服务发出去的，销毁它等于让别处持有悬空指针。 */
+    ESP_LOGW(TAG, "[UIService] 画布句柄不在登记表中，拒绝销毁");
+    return ESP_ERR_INVALID_ARG;
+}
+
+bool ui_service_security_prompt_active(void) {
+    return ui_prompt_is_active();
 }
 
 /* ========================================================================= */
@@ -146,6 +242,22 @@ esp_err_t services_init_all(void) {
     if (notification_service_init() != ESP_OK) { ESP_LOGE(TAG, "NotificationService 初始化失败");  return ESP_FAIL; }
     if (battery_service_init()     != ESP_OK) { ESP_LOGE(TAG, "BatteryService 初始化失败");  return ESP_FAIL; }
     if (rtc_service_init()         != ESP_OK) { ESP_LOGE(TAG, "RTCService 初始化失败");      return ESP_FAIL; }
+
+    /* 设置持久化：失败只警告。NVS 里还有与凭据相关的状态，settings_service_init()
+       明确拒绝擦除分区；存储坏掉时设备应降级继续工作，而不是整机起不来。 */
+    if (settings_service_init() != ESP_OK) {
+        ESP_LOGW(TAG, "SettingsService 初始化失败——设置将无法持久化");
+    }
+
+    /* BOOT 键服务：button_hal 已在 hal_init_all() 里就绪。 */
+    if (button_service_init() != ESP_OK) {
+        ESP_LOGW(TAG, "ButtonService 初始化失败——BOOT 键事件不可用");
+    }
+
+    /* 手势识别：只在主任务轮询，失败只影响下拉/上滑手势。 */
+    if (ui_input_init() != ESP_OK) {
+        ESP_LOGW(TAG, "手势输入初始化失败——顶部下拉将不可用");
+    }
 
     ESP_LOGI(TAG, "全部系统服务初始化完成");
     return ESP_OK;
