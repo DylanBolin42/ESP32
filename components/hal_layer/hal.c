@@ -61,6 +61,12 @@ esp_err_t hal_init_all(void) {
         ESP_LOGW(TAG, "存储 HAL 初始化失败，SD 卡不可用");
     }
 
+    /* BLE 失败只告警：控制中心的蓝牙页显示 Off，认证器与其它界面不受影响。
+       NimBLE 会创建自己的主机任务，初始化本身不阻塞主任务。 */
+    if (ble_hal_init() != ESP_OK) {
+        ESP_LOGW(TAG, "蓝牙 HAL 初始化失败，控制中心蓝牙不可用");
+    }
+
     ESP_LOGI(TAG, "全部 HAL 接口初始化完成。");
     return ESP_OK;
 }

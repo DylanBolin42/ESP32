@@ -1,7 +1,7 @@
 /**
  * @file hal.h
  * @brief HAL (Hardware Abstraction Layer) 统一汇总头文件
- * @details 汇总暴露 display, audio, button, rtc, battery, imu, storage, wifi, usb 抽象接口
+ * @details 汇总暴露 display, audio, button, rtc, battery, imu, storage, ble, wifi, usb 抽象接口
  */
 
 #ifndef HAL_H
@@ -16,6 +16,7 @@
 #include "hal_layer/touch_hal.h"
 #include "hal_layer/imu_hal.h"
 #include "hal_layer/storage_hal.h"
+#include "hal_layer/ble_hal.h"
 #include "hal_layer/wifi_hal.h"
 #include "hal_layer/usb_hal.h"
 

@@ -17,6 +17,7 @@
 #include "services/NotificationService.h"
 #include "services/SettingsService.h"
 #include "services/DeviceService.h"
+#include "services/BleService.h"
 #include "services/ButtonService.h"
 #include "services/TimerService.h"
 #include "services/MusicService.h"
