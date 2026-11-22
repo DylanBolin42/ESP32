@@ -65,6 +65,16 @@ typedef struct {
 static ble_hal_pending_name_t s_pending_names[BLE_HAL_PENDING_NAMES];
 static uint32_t               s_pending_next;
 
+/** 诊断日志：记录本轮扫描已经打印过摘要的地址，避免每 10 ms 刷一行。 */
+#define BLE_HAL_SEEN_LOG 64
+typedef struct {
+    uint8_t addr[6];
+    uint8_t addr_type;
+} ble_hal_seen_t;
+
+static ble_hal_seen_t s_seen[BLE_HAL_SEEN_LOG];
+static size_t         s_seen_count;
+
 /** 连接状态 */
 static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static bool     s_connected;
@@ -309,59 +319,81 @@ static int find_result_locked(const uint8_t addr[6], uint8_t addr_type) {
 }
 
 /**
- * @brief 处理一条广播/扫描响应
+ * @brief 处理一条广播/扫描响应（地址与类型已归一化）
  *
  * @details
  * 传入参数：
- *   - disc: [in] NimBLE 发现的广播描述
+ *   - addr / addr_type: [in] 广播源地址
+ *   - rssi: [in] 信号强度
+ *   - connectable: [in] 是否可连接广播
+ *   - is_scan_rsp: [in] 是否扫描响应
+ *   - data / len: [in] 广播数据
  * 做哪些处理：
  *     - 可连接广播：已有地址则更新 RSSI/名称，否则追加；表满时换出
  *       无名条目（见 pick_victim_locked），保证具名设备能进列表；
  *     - 扫描响应：已有条目则更新名称与 RSSI；没有条目就把名称存入
  *       扫描响应名称缓存，等广播出现时补名；
- *     - 不可连接广播：忽略。
+ *     - 每个地址每轮扫描只打印一次广播摘要（长度、是否可连接、解析出的
+ *       名称），用于实机对照"设备到底发的是什么包"。
  * 返回哪些值：无
  */
-static void handle_disc(const struct ble_gap_disc_desc *disc) {
-    if (disc == NULL) {
-        return;
-    }
-
-    const uint8_t type = disc->event_type;
-    const bool is_scan_rsp = (type == BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP);
-    const bool connectable =
-        (type == BLE_HCI_ADV_RPT_EVTYPE_ADV_IND || type == BLE_HCI_ADV_RPT_EVTYPE_DIR_IND);
-
-    /* 不可连接、也不是扫描响应的广播没有任何用处。 */
-    if (!connectable && !is_scan_rsp) {
-        return;
-    }
-
+static void handle_adv(const uint8_t addr[6], uint8_t addr_type, int8_t rssi,
+                       bool connectable, bool is_scan_rsp,
+                       const uint8_t *data, uint8_t len) {
     char name[BLE_HAL_NAME_MAX];
-    parse_adv_name(disc->data, disc->length_data, name, sizeof(name));
+    parse_adv_name(data, len, name, sizeof(name));
+
+    bool log_first_sight = false;
+    bool log_name_resolved = false;
 
     portENTER_CRITICAL(&s_lock);
-    int index = find_result_locked(disc->addr.val, disc->addr.type);
+
+    /* 诊断日志：本轮扫描里第一次见到这个地址时打印一次。 */
+    bool seen = false;
+    for (size_t i = 0; i < s_seen_count && i < BLE_HAL_SEEN_LOG; i++) {
+        if (s_seen[i].addr_type == addr_type &&
+            memcmp(s_seen[i].addr, addr, 6) == 0) {
+            seen = true;
+            break;
+        }
+    }
+    if (!seen) {
+        if (s_seen_count < BLE_HAL_SEEN_LOG) {
+            s_seen_count++;
+        }
+        const size_t slot = (s_seen_count - 1) % BLE_HAL_SEEN_LOG;
+        s_seen[slot].addr_type = addr_type;
+        memcpy(s_seen[slot].addr, addr, 6);
+        log_first_sight = true;
+    }
+
+    int index = find_result_locked(addr, addr_type);
     if (index >= 0) {
         ble_hal_device_t *slot = &s_results[index];
-        slot->rssi = disc->rssi;
+        slot->rssi = rssi;
         if (connectable) {
             slot->connectable = true;
         }
-        if (name[0] != '\0') {
+        if (name[0] != '\0' && strcmp(slot->name, name) != 0) {
+            if (slot->name[0] == '\0') {
+                log_name_resolved = true;   /* 从空到有：值得打一行 */
+            }
             memcpy(slot->name, name, sizeof(slot->name));
             slot->name[sizeof(slot->name) - 1] = '\0';
         } else if (slot->name[0] == '\0') {
             /* 名字可能早就随扫描响应缓存下来了。 */
-            const char *cached = pending_name_locked(disc->addr.val, disc->addr.type);
+            const char *cached = pending_name_locked(addr, addr_type);
             if (cached != NULL) {
                 strncpy(slot->name, cached, sizeof(slot->name) - 1);
                 slot->name[sizeof(slot->name) - 1] = '\0';
+                strncpy(name, cached, sizeof(name) - 1);
+                name[sizeof(name) - 1] = '\0';
+                log_name_resolved = true;
             }
         }
     } else if (is_scan_rsp) {
         if (name[0] != '\0') {
-            pending_name_put_locked(disc->addr.val, disc->addr.type, name);
+            pending_name_put_locked(addr, addr_type, name);
         }
     } else {
         int slot_index;
@@ -374,15 +406,15 @@ static void handle_disc(const struct ble_gap_disc_desc *disc) {
         if (slot_index >= 0) {
             ble_hal_device_t *slot = &s_results[slot_index];
             memset(slot, 0, sizeof(*slot));
-            memcpy(slot->addr, disc->addr.val, sizeof(slot->addr));
-            slot->addr_type = disc->addr.type;
+            memcpy(slot->addr, addr, sizeof(slot->addr));
+            slot->addr_type = addr_type;
             slot->connectable = true;
-            slot->rssi = disc->rssi;
+            slot->rssi = rssi;
             if (name[0] != '\0') {
                 memcpy(slot->name, name, sizeof(slot->name));
                 slot->name[sizeof(slot->name) - 1] = '\0';
             } else {
-                const char *cached = pending_name_locked(disc->addr.val, disc->addr.type);
+                const char *cached = pending_name_locked(addr, addr_type);
                 if (cached != NULL) {
                     strncpy(slot->name, cached, sizeof(slot->name) - 1);
                     slot->name[sizeof(slot->name) - 1] = '\0';
@@ -390,8 +422,98 @@ static void handle_disc(const struct ble_gap_disc_desc *disc) {
             }
         }
     }
+
     portEXIT_CRITICAL(&s_lock);
+
+    if (log_first_sight) {
+        /* 日志放在临界区外：串口输出很慢，不能占着锁。地址按显示顺序打印。 */
+        ESP_LOGI(TAG, "广播 %02X:%02X:%02X:%02X:%02X:%02X type=%u rssi=%d conn=%d rsp=%d len=%u name=\"%s\"",
+                 (unsigned)addr[5], (unsigned)addr[4], (unsigned)addr[3],
+                 (unsigned)addr[2], (unsigned)addr[1], (unsigned)addr[0],
+                 (unsigned)addr_type, (int)rssi,
+                 (int)(connectable ? 1 : 0), (int)(is_scan_rsp ? 1 : 0),
+                 (unsigned)len, name);
+    } else if (log_name_resolved) {
+        ESP_LOGI(TAG, "名称解析 %02X:%02X:%02X:%02X:%02X:%02X name=\"%s\"",
+                 (unsigned)addr[5], (unsigned)addr[4], (unsigned)addr[3],
+                 (unsigned)addr[2], (unsigned)addr[1], (unsigned)addr[0], name);
+    }
 }
+
+/**
+ * @brief 处理一条传统（legacy）广播/扫描响应
+ *
+ * @details 传入参数：
+ *   - disc: [in] NimBLE 发现的广播描述
+ * 做哪些处理：把 legacy 事件类型翻译成"可连接 / 扫描响应"两个布尔量，
+ *            再交给 handle_adv() 统一处理。
+ * 返回哪些值：无
+ */
+static void handle_disc(const struct ble_gap_disc_desc *disc) {
+    if (disc == NULL) {
+        return;
+    }
+
+    const uint8_t type = disc->event_type;
+    const bool is_scan_rsp = (type == BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP);
+    const bool connectable =
+        (type == BLE_HCI_ADV_RPT_EVTYPE_ADV_IND || type == BLE_HCI_ADV_RPT_EVTYPE_DIR_IND);
+
+    /* 不可连接、也不是扫描响应的广播没有任何用处（只用于日志对照）。 */
+    if (!connectable && !is_scan_rsp) {
+        handle_adv(disc->addr.val, disc->addr.type, disc->rssi,
+                   false, false, disc->data, disc->length_data);
+        return;
+    }
+
+    handle_adv(disc->addr.val, disc->addr.type, disc->rssi,
+               connectable, is_scan_rsp, disc->data, disc->length_data);
+}
+
+/**
+ * @brief 处理一条扩展（extended）广播/扫描响应
+ *
+ * @details
+ * 传入参数：
+ *   - disc: [in] NimBLE 扩展广播描述
+ * 做哪些处理：扩展广播把"是否可连接/是否扫描响应"放在 props 位掩码里；
+ *            由传统 PDU 包装的扩展报告还会带 legacy_event_type，优先用
+ *            它判定。BLE 5 音箱（小度这类）常走这条路径，之前回调完全
+ *            忽略 EXT_DISC，所以这类设备永远不出现在列表里。
+ * 返回哪些值：无
+ * @note 只有打开 CONFIG_BT_NIMBLE_EXT_ADV 时 NimBLE 才会投递 EXT_DISC，
+ *       描述结构也只在该配置下定义。
+ */
+#if MYNEWT_VAL(BLE_EXT_ADV)
+static void handle_ext_disc(const struct ble_gap_ext_disc_desc *disc) {
+    if (disc == NULL) {
+        return;
+    }
+
+    bool connectable = (disc->props & BLE_HCI_ADV_CONN_MASK) != 0;
+    bool is_scan_rsp = (disc->props & BLE_HCI_ADV_SCAN_RSP_MASK) != 0;
+
+    if (disc->props & BLE_HCI_ADV_LEGACY_MASK) {
+        switch (disc->legacy_event_type) {
+            case BLE_HCI_ADV_RPT_EVTYPE_ADV_IND:
+            case BLE_HCI_ADV_RPT_EVTYPE_DIR_IND:
+                connectable = true;
+                is_scan_rsp = false;
+                break;
+            case BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP:
+                connectable = false;
+                is_scan_rsp = true;
+                break;
+            default:
+                connectable = false;
+                break;
+        }
+    }
+
+    handle_adv(disc->addr.val, disc->addr.type, disc->rssi,
+               connectable, is_scan_rsp, disc->data, disc->length_data);
+}
+#endif /* MYNEWT_VAL(BLE_EXT_ADV) */
 
 /**
  * @brief NimBLE GAP 事件回调（运行在主机任务）
@@ -409,6 +531,12 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg) {
     switch (event->type) {
         case BLE_GAP_EVENT_DISC:
             handle_disc(&event->disc);
+            break;
+
+        case BLE_GAP_EVENT_EXT_DISC:
+#if MYNEWT_VAL(BLE_EXT_ADV)
+            handle_ext_disc(&event->ext_disc);
+#endif
             break;
 
         case BLE_GAP_EVENT_DISC_COMPLETE: {
@@ -565,6 +693,7 @@ esp_err_t ble_hal_start_scan(void) {
     s_result_count = 0;
     memset(s_pending_names, 0, sizeof(s_pending_names));
     s_pending_next = 0;
+    s_seen_count = 0;
     s_scanning = true;
     const uint32_t scan_gen = ++s_scan_gen;
     const uint8_t own_addr_type = s_own_addr_type;

@@ -719,9 +719,12 @@ void ControlApp::bindDeviceRow(void *ctx, int index, char *primary, size_t prima
                  (dev.name[0] != '\0') ? dev.name : "(unnamed)");
     }
     if (secondary != nullptr && secondary_cap > 0) {
-        /* 地址是小端：显示地址的末尾 4 位 = addr[1]:addr[0]。 */
-        snprintf(secondary, secondary_cap, "%02X:%02X  %d dBm",
-                 (unsigned)dev.addr[1], (unsigned)dev.addr[0], (int)dev.rssi);
+        /* 地址按 NimBLE 的小端顺序保存，显示时反过来。完整地址用于和
+           手机/电脑的蓝牙扫描结果对照；名称暂时没解析出来时也能认出设备。 */
+        snprintf(secondary, secondary_cap, "%02X:%02X:%02X:%02X:%02X:%02X  %d dBm",
+                 (unsigned)dev.addr[5], (unsigned)dev.addr[4], (unsigned)dev.addr[3],
+                 (unsigned)dev.addr[2], (unsigned)dev.addr[1], (unsigned)dev.addr[0],
+                 (int)dev.rssi);
     }
 }
 
