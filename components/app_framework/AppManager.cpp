@@ -37,11 +37,12 @@ esp_err_t AppManager::beginEventRouting() {
         EVENT_UI_TOUCH_DOWN,
         EVENT_UI_TOUCH_MOVE,
         EVENT_UI_TOUCH_UP,
+        EVENT_UI_TOUCH_LONG_PRESS,
         EVENT_KEY_BOOT_DOWN,
         EVENT_KEY_BOOT_UP,
         EVENT_KEY_BOOT_LONG,
         EVENT_UI_SWIPE_DOWN,
-        EVENT_UI_SWIPE_UP,
+        EVENT_UI_SWIPE_RIGHT,
     };
 
     for (uint32_t event_id : routed_events) {
@@ -51,6 +52,20 @@ esp_err_t AppManager::beginEventRouting() {
                      (unsigned)event_id, esp_err_to_name(err));
             return err;
         }
+    }
+
+    /* 闹钟事件不属于"触摸/按键/手势"的默认路由，但同样必须由管理器统一
+       处理：触发时强制切到 ring，关闭后切回原界面。订阅放在这里，保证
+       apps_register_all() 已经把所有 App 注册完毕。 */
+    esp_err_t alarm_err = event_bus_subscribe(EVENT_TIMER_ALARM_FIRED,
+                                              onTimerAlarmEvent, nullptr);
+    if (alarm_err == ESP_OK) {
+        alarm_err = event_bus_subscribe(EVENT_TIMER_ALARM_DISMISSED,
+                                        onTimerAlarmEvent, nullptr);
+    }
+    if (alarm_err != ESP_OK) {
+        ESP_LOGE(TAG, "订阅闹钟事件失败: %s", esp_err_to_name(alarm_err));
+        return alarm_err;
     }
 
     m_routing_started = true;
@@ -63,7 +78,7 @@ esp_err_t AppManager::beginEventRouting() {
                  AppNames::HOME);
     }
 
-    ESP_LOGI(TAG, "全局事件路由已启动（触摸 / BOOT / 手势）");
+    ESP_LOGI(TAG, "全局事件路由已启动（触摸 / BOOT / 手势 / 闹钟）");
     return ESP_OK;
 }
 
@@ -165,6 +180,44 @@ void AppManager::onGlobalEvent(const event_message_t *event_msg, void *user_ctx)
     getInstance().handleGlobalEvent(event_msg);
 }
 
+void AppManager::onTimerAlarmEvent(const event_message_t *event_msg, void *user_ctx) {
+    (void)user_ctx;
+    getInstance().handleTimerAlarmEvent(event_msg);
+}
+
+void AppManager::handleTimerAlarmEvent(const event_message_t *event_msg) {
+    if (event_msg == nullptr) {
+        return;
+    }
+
+    const std::string active = activeAppName();
+
+    if (event_msg->event_id == EVENT_TIMER_ALARM_FIRED) {
+        if (active == AppNames::RING) {
+            /* 已经覆盖着响铃界面：不要用 "ring" 覆盖记住的返回目标，
+               也不要重复销毁/重建界面。 */
+            return;
+        }
+        /* 记住响铃前是谁在前台；空串表示开机尚未切换过，关闭后回 home。
+           事件可能由 TimerService 的任务发布，这里只写字符串，真正的
+           切换在下一帧 update() 里完成（与 BOOT 事件相同）。 */
+        m_ring_return_app = active;
+        requestSwitchTo(AppNames::RING);
+        return;
+    }
+
+    if (event_msg->event_id == EVENT_TIMER_ALARM_DISMISSED) {
+        if (active != AppNames::RING) {
+            return;
+        }
+        const std::string target = m_ring_return_app.empty()
+                                       ? std::string(AppNames::HOME)
+                                       : m_ring_return_app;
+        m_ring_return_app.clear();
+        requestSwitchTo(target);
+    }
+}
+
 void AppManager::handleGlobalEvent(const event_message_t *event_msg) {
     if (event_msg == nullptr) {
         return;
@@ -182,6 +235,13 @@ void AppManager::handleGlobalEvent(const event_message_t *event_msg) {
     if (event_msg->event_id == EVENT_KEY_BOOT_LONG) {
         m_boot_long_consumed = true;
         const std::string active = activeAppName();
+        if (active == AppNames::RING) {
+            /* 响铃界面是模态的：长按不回主界面。否则铃声还在响、界面已经
+               切走，用户既看不到也关不掉，只能等下一次闹钟事件。
+               关闭方式只有两个：Dismiss 按钮与短按 BOOT。 */
+            ESP_LOGI(TAG, "响铃中忽略 BOOT 长按（先关闭闹钟）");
+            return;
+        }
         if (active != AppNames::HOME) {
             ESP_LOGI(TAG, "BOOT 长按：回到主界面");
             requestSwitchTo(AppNames::HOME);
@@ -219,7 +279,10 @@ void AppManager::handleGlobalEvent(const event_message_t *event_msg) {
             }
             break;
 
-        case EVENT_UI_SWIPE_UP:
+        case EVENT_UI_SWIPE_RIGHT:
+            /* 横向右滑 = 返回主界面。原来是"从底部上滑"，改成右滑是因为上滑
+               落在音乐列表、滚轮这些可以纵向拖动的控件上会互相抢手势。
+               带水平拖动的界面（控制中心滑条）必须在前台 App 里消费该事件。 */
             if (active != AppNames::HOME) {
                 requestSwitchTo(AppNames::HOME);
             }

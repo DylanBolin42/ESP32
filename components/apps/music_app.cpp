@@ -38,20 +38,26 @@ constexpr int32_t FILTER_Y = 10;
 constexpr int32_t FILTER_W = 132;
 constexpr int32_t FILTER_H = 36;
 
-constexpr int32_t ROW_X = 8;
-constexpr int32_t ROW_W = 352;
-constexpr int32_t ROW_Y0 = 58;
-constexpr int32_t ROW_H = 48;
+/* 分组菜单仍然分页，每页 6 条 */
 constexpr int32_t ROW_COUNT = 6;
 
-constexpr int32_t NOTICE_Y = 348;
+/* 曲目滚动列表 */
+constexpr int32_t LIST_X = 8;
+constexpr int32_t LIST_Y = 58;
+constexpr int32_t LIST_W = 352;
+constexpr int32_t LIST_ROW_H = 60;
+constexpr int32_t LIST_VISIBLE_ROWS = 5;
+/* 高度必须取行高的整数倍：UiScrollList 不做矩形裁剪，若 h 比
+   visible_rows * row_h 多出半行，滚到底部时半行会画到顶栏/按钮上。
+   名字避开 LIST_H：FreeRTOS 的 list.h 用这个宏做头文件保护。 */
+constexpr int32_t LIST_VIEW_H = LIST_ROW_H * LIST_VISIBLE_ROWS;
 
-constexpr int32_t NAV_Y = 378;
-constexpr int32_t NAV_H = 58;
-constexpr int32_t NAV_BTN_W = 100;
-constexpr int32_t NAV_UP_X = 8;
-constexpr int32_t NAV_DOWN_X = 140;
-constexpr int32_t NAV_NOW_X = 260;
+constexpr int32_t NOTICE_Y = 380;
+
+constexpr int32_t NOW_X = 260;
+constexpr int32_t NOW_Y = 380;
+constexpr int32_t NOW_W = 100;
+constexpr int32_t NOW_H = 56;
 
 /* 筛选类型菜单 */
 constexpr int32_t MENU_PANEL_X = 8;
@@ -119,7 +125,6 @@ constexpr uint32_t COLOR_ACCENT = 0x3FA9F5;
 constexpr uint32_t COLOR_TEXT = 0xFFFFFF;
 constexpr uint32_t COLOR_MUTED = 0x9AA4AE;
 constexpr uint32_t COLOR_RED = 0xFF5A5A;
-constexpr uint32_t COLOR_AMBER = 0xFFB74D;
 constexpr uint32_t COLOR_PANEL = 0x12151A;
 
 /* ========================================================================= */
@@ -283,7 +288,6 @@ esp_err_t MusicApp::init()
 
     m_view = View::LIST;
     m_overlay = Overlay::NONE;
-    m_page = 0;
     m_group_page = 0;
     m_notice[0] = '\0';
     m_notice_until_ms = 0;
@@ -291,6 +295,10 @@ esp_err_t MusicApp::init()
     m_have_status = false;
     m_have_scan = false;
     m_need_rebuild = true;
+    m_list_active = false;
+    m_list_gesture = false;
+    m_pending_scroll_to_current = false;
+    m_list.destroy();
     reset_inplace_cache();
     return ESP_OK;
 }
@@ -304,10 +312,16 @@ void MusicApp::destroy()
         }
         m_canvas = nullptr;
     }
+    /* 对象随画布一起销毁，这里只把句柄作废。 */
+    m_list.destroy();
+    m_list_active = false;
+    m_list_gesture = false;
     m_h_filter_label = nullptr;
     m_h_page_label = nullptr;
     m_h_scan_label = nullptr;
     m_h_notice = nullptr;
+    m_h_now_bg = nullptr;
+    m_h_now_label = nullptr;
     m_h_time = nullptr;
     m_h_progress = nullptr;
     m_h_play_label = nullptr;
@@ -322,8 +336,11 @@ void MusicApp::update()
 
     uint32_t now = now_ms();
     if (m_notice[0] != '\0' && (int32_t)(now - m_notice_until_ms) >= 0) {
+        /* 提示条就地隐藏，避免为了它整页重建把滚动位置清零。 */
         m_notice[0] = '\0';
-        m_need_rebuild = true;
+        if (m_h_notice != nullptr) {
+            (void)ui_draw_set_visible(m_h_notice, false);
+        }
     }
 
     /* ---- 扫描状态 ---- */
@@ -337,14 +354,8 @@ void MusicApp::update()
     m_have_scan = true;
 
     if (scan_state_changed || (scan_view_changed && scan.state == MUSIC_SCAN_DONE)) {
+        /* 扫描阶段 / 筛选视图变化会改变列表内容，按新数量重建一次。 */
         m_need_rebuild = true;
-    }
-    if (scan.state == MUSIC_SCAN_DONE) {
-        uint16_t pages = page_count();
-        if (pages > 0 && m_page >= pages) {
-            m_page = (uint16_t)(pages - 1);
-            m_need_rebuild = true;
-        }
     }
 
     /* ---- 播放状态 ---- */
@@ -369,21 +380,23 @@ void MusicApp::update()
                          strcmp(status.error_msg, m_last_status.error_msg) != 0;
 
     if (track_changed) {
-        m_need_rebuild = true;
         reset_player_cache();
     }
-    if (state_changed && m_view == View::LIST) {
-        m_need_rebuild = true;
-    }
-    if (mode_changed && m_view == View::PLAYER) {
-        m_need_rebuild = true;
-    }
-    if (error_changed && m_view == View::PLAYER) {
+    /* 列表页的曲目文本、高亮与 Now 按钮都能就地更新，状态变化不必整页重建；
+       播放页的静态内容依赖这些值，仍需重建。 */
+    if (m_view == View::PLAYER &&
+        (track_changed || state_changed || mode_changed || error_changed)) {
         m_need_rebuild = true;
     }
 
     m_last_status = status;
     m_have_status = true;
+
+    /* 列表的拖动、吸附与滚动条由控件自己完成；这里每帧只同步数量/高亮。 */
+    if (m_view == View::LIST && m_list_active && !m_need_rebuild) {
+        sync_list_state();
+        (void)m_list.update();
+    }
 }
 
 void MusicApp::draw()
@@ -410,10 +423,14 @@ void MusicApp::reset_inplace_cache()
     m_disp_state = MUSIC_STATE_STOPPED;
     m_disp_mode = MUSIC_MODE_SEQUENTIAL;
     m_disp_scan_count = 0xFFFFFFFFu;
+    m_disp_list_count = 0xFFFFFFFFu;
+    m_disp_has_now = false;
     m_h_filter_label = nullptr;
     m_h_page_label = nullptr;
     m_h_scan_label = nullptr;
     m_h_notice = nullptr;
+    m_h_now_bg = nullptr;
+    m_h_now_label = nullptr;
     m_h_time = nullptr;
     m_h_progress = nullptr;
     m_h_play_label = nullptr;
@@ -438,6 +455,10 @@ void MusicApp::rebuild()
     if (err != ESP_OK) {
         ESP_LOGW("MUSIC_APP", "清空画布失败: %s", esp_err_to_name(err));
     }
+    /* 画布对象已全部销毁，列表句柄随之失效。 */
+    m_list.destroy();
+    m_list_active = false;
+    m_list_gesture = false;
     reset_inplace_cache();
 
     if (m_view == View::LIST) {
@@ -472,17 +493,14 @@ void MusicApp::build_list()
                                 FILTER_Y + (FILTER_H - font_height(UI_FONT_SMALL)) / 2,
                                 UI_FONT_SMALL, UI_ALIGN_CENTER, COLOR_TEXT, chip);
 
-    /* 页码 / 曲目数 */
+    /* 曲目数（不再显示分页，列表靠拖动滚动） */
     char page_text[40];
     if (m_have_scan && m_last_scan.state == MUSIC_SCAN_RUNNING) {
         copy_str(page_text, sizeof(page_text), "Scanning");
-    } else if (m_have_scan && m_last_scan.view_count > 0) {
-        uint16_t pages = page_count();
-        (void)snprintf(page_text, sizeof(page_text), "%u / %u",
-                       (unsigned)(m_page + 1),
-                       (unsigned)(pages == 0 ? 1 : pages));
     } else {
-        copy_str(page_text, sizeof(page_text), "0 / 0");
+        uint32_t count = m_have_scan ? m_last_scan.view_count : 0;
+        (void)snprintf(page_text, sizeof(page_text), "%u track%s",
+                       (unsigned)count, count == 1 ? "" : "s");
     }
     m_h_page_label = add_text(m_canvas, PAGE_CENTER_X, PAGE_TEXT_Y, UI_FONT_BODY,
                               UI_ALIGN_CENTER, COLOR_MUTED, page_text);
@@ -542,58 +560,67 @@ void MusicApp::build_list()
         return;
     }
 
-    /* ---- 曲目行 ---- */
-    uint16_t start = (uint16_t)(m_page * ROW_COUNT);
-    for (int32_t i = 0; i < ROW_COUNT; i++) {
-        uint16_t index = (uint16_t)(start + i);
-        if (index >= view_count) {
-            break;
-        }
-        music_track_t track;
-        if (music_service_get_track(index, &track) != ESP_OK) {
-            continue;
-        }
+    /* ---- 曲目滚动列表 ---- */
+    UiScrollList::Config list_cfg{};
+    list_cfg.x = LIST_X;
+    list_cfg.y = LIST_Y;
+    list_cfg.w = LIST_W;
+    list_cfg.h = LIST_VIEW_H;
+    list_cfg.row_h = LIST_ROW_H;
+    list_cfg.visible_rows = LIST_VISIBLE_ROWS;
+    list_cfg.color_row = COLOR_ROW;
+    list_cfg.color_row_selected = COLOR_ROW_ACTIVE;
+    list_cfg.color_text = COLOR_TEXT;
+    list_cfg.color_text_muted = COLOR_MUTED;
+    list_cfg.color_scrollbar = COLOR_ACCENT;
+    list_cfg.binder = &MusicApp::list_binder;
+    list_cfg.ctx = this;
 
-        int32_t y = ROW_Y0 + i * ROW_H;
-        bool active = m_have_status &&
-                      m_last_status.state != MUSIC_STATE_STOPPED &&
-                      m_last_status.view_index == index;
-        add_rect(m_canvas, ROW_X, y, ROW_W, ROW_H - 2, 8,
-                 active ? COLOR_ROW_ACTIVE : COLOR_ROW);
-
-        char title[64];
-        char artist[64];
-        copy_fit(title, sizeof(title), track.title, 24);
-        copy_fit(artist, sizeof(artist), track.artist, 42);
-        add_text(m_canvas, ROW_X + 12, y + 2, UI_FONT_BODY, UI_ALIGN_LEFT,
-                 COLOR_TEXT, title);
-        add_text(m_canvas, ROW_X + 12, y + ROW_H - 18, UI_FONT_SMALL,
-                 UI_ALIGN_LEFT, COLOR_MUTED, artist);
-        if (track.format == MUSIC_FORMAT_M4A) {
-            add_text(m_canvas, ROW_X + ROW_W - 6, y + 16, UI_FONT_SMALL,
-                     UI_ALIGN_RIGHT, COLOR_AMBER, "M4A");
+    esp_err_t list_err = m_list.create(m_canvas, list_cfg);
+    if (list_err == ESP_OK) {
+        m_list_active = true;
+        m_list.set_count(view_count);
+        m_disp_list_count = view_count;
+        int selected = current_view_index();
+        m_list.set_selected(selected);
+        if (m_pending_scroll_to_current) {
+            if (selected >= 0) {
+                m_list.scroll_to_index(selected);
+            }
+            m_pending_scroll_to_current = false;
         }
+        /* 立刻排一次版，避免重建后的这一帧只看到空行。 */
+        (void)m_list.update();
+    } else {
+        ESP_LOGW("MUSIC_APP", "曲目滚动列表创建失败: %s", esp_err_to_name(list_err));
+        m_list_active = false;
     }
 
-    /* ---- 提示条 ---- */
+    /* ---- 提示条（AAC 不支持等） ---- */
+    char notice[64];
+    notice[0] = '\0';
     if (m_notice[0] != '\0') {
-        char notice[64];
-        copy_fit(notice, sizeof(notice), m_notice, 48);
-        m_h_notice = add_text(m_canvas, ROW_X + 4, NOTICE_Y, UI_FONT_SMALL,
-                              UI_ALIGN_LEFT, COLOR_RED, notice);
+        copy_fit(notice, sizeof(notice), m_notice, 28);
+    }
+    m_h_notice = add_text(m_canvas, LIST_X + 4, NOTICE_Y, UI_FONT_SMALL,
+                          UI_ALIGN_LEFT, COLOR_RED, notice);
+    if (m_h_notice != nullptr) {
+        (void)ui_draw_set_visible(m_h_notice, m_notice[0] != '\0');
     }
 
-    /* ---- 底部翻页 / 正在播放 ---- */
-    add_button(m_canvas, NAV_UP_X, NAV_Y, NAV_BTN_W, NAV_H, COLOR_BUTTON,
-               UI_FONT_BODY, COLOR_TEXT, "Up");
-    add_button(m_canvas, NAV_DOWN_X, NAV_Y, NAV_BTN_W, NAV_H, COLOR_BUTTON,
-               UI_FONT_BODY, COLOR_TEXT, "Down");
-    bool has_now = m_have_status && m_last_status.track.path[0] != '\0' &&
-                   m_last_status.state != MUSIC_STATE_STOPPED;
-    if (has_now) {
-        add_button(m_canvas, NAV_NOW_X, NAV_Y, NAV_BTN_W, NAV_H, COLOR_ACCENT,
-                   UI_FONT_BODY, COLOR_BG, "Now");
+    /* ---- 右下角：回到播放页 ---- */
+    bool has_now = has_now_track();
+    m_h_now_bg = add_rect(m_canvas, NOW_X, NOW_Y, NOW_W, NOW_H, 10, COLOR_ACCENT);
+    m_h_now_label = add_text(m_canvas, NOW_X + NOW_W / 2,
+                             NOW_Y + (NOW_H - font_height(UI_FONT_BODY)) / 2,
+                             UI_FONT_BODY, UI_ALIGN_CENTER, COLOR_BG, "Now");
+    if (m_h_now_bg != nullptr) {
+        (void)ui_draw_set_visible(m_h_now_bg, has_now);
     }
+    if (m_h_now_label != nullptr) {
+        (void)ui_draw_set_visible(m_h_now_label, has_now);
+    }
+    m_disp_has_now = has_now;
 }
 
 void MusicApp::build_type_menu()
@@ -837,6 +864,13 @@ bool MusicApp::onEvent(const event_message_t *event_msg)
                 m_last_x = p->x;
                 m_last_y = p->y;
                 m_down = true;
+                /* 列表矩形内的手势交给滚动控件；浮层打开时不转发。 */
+                m_list_gesture = false;
+                if (m_view == View::LIST && m_overlay == Overlay::NONE &&
+                    m_list_active && m_list.contains(p->x, p->y)) {
+                    m_list.on_touch_down(p->x, p->y);
+                    m_list_gesture = true;
+                }
             }
             return false;
 
@@ -847,6 +881,9 @@ bool MusicApp::onEvent(const event_message_t *event_msg)
                     static_cast<const ui_touch_payload_t *>(event_msg->data);
                 m_last_x = p->x;
                 m_last_y = p->y;
+                if (m_list_gesture) {
+                    m_list.on_touch_move(p->x, p->y);
+                }
             }
             return false;
 
@@ -857,6 +894,17 @@ bool MusicApp::onEvent(const event_message_t *event_msg)
                     static_cast<const ui_touch_payload_t *>(event_msg->data);
                 int16_t x = p->x;
                 int16_t y = p->y;
+                if (m_list_gesture) {
+                    /* 列表接管了这次手势：抬起后命中轻点就播放该曲目。 */
+                    m_list_gesture = false;
+                    m_down = false;
+                    m_list.on_touch_up();
+                    int index = m_list.take_tap_index();
+                    if (index >= 0) {
+                        play_track((uint16_t)index);
+                    }
+                    return false;
+                }
                 bool tap = m_down &&
                            std::abs((int)x - (int)m_down_x) +
                                    std::abs((int)y - (int)m_down_y) <= 24;
@@ -929,47 +977,10 @@ void MusicApp::handle_list_tap(int16_t x, int16_t y)
         return;
     }
 
-    /* 曲目行 */
-    if (hit_rect(x, y, ROW_X, ROW_Y0, ROW_W, ROW_COUNT * ROW_H)) {
-        uint16_t row = (uint16_t)((y - ROW_Y0) / ROW_H);
-        uint16_t index = (uint16_t)(m_page * ROW_COUNT + row);
-        if (index >= m_last_scan.view_count) {
-            return;
-        }
-        esp_err_t err = music_service_play(index);
-        if (err == ESP_OK) {
-            m_view = View::PLAYER;
-            reset_player_cache();
-            m_need_rebuild = true;
-        } else if (err == ESP_ERR_NOT_SUPPORTED) {
-            set_notice("AAC playback not supported", 4000);
-        } else {
-            set_notice("Playback failed", 3000);
-        }
-        return;
-    }
-
-    /* 底部翻页 */
-    if (hit_rect(x, y, NAV_UP_X, NAV_Y, NAV_BTN_W, NAV_H)) {
-        if (m_page > 0) {
-            m_page--;
-            m_need_rebuild = true;
-        }
-        return;
-    }
-    if (hit_rect(x, y, NAV_DOWN_X, NAV_Y, NAV_BTN_W, NAV_H)) {
-        if ((uint32_t)m_page + 1u < (uint32_t)page_count()) {
-            m_page++;
-            m_need_rebuild = true;
-        }
-        return;
-    }
-    if (hit_rect(x, y, NAV_NOW_X, NAV_Y, NAV_BTN_W, NAV_H)) {
-        bool has_now = m_have_status && m_last_status.track.path[0] != '\0' &&
-                       m_last_status.state != MUSIC_STATE_STOPPED;
-        if (has_now) {
-            open_player_from_list();
-        }
+    /* 曲目行由 UiScrollList 在触摸路径里消费；这里只剩右下角 Now。 */
+    if (hit_rect(x, y, NOW_X, NOW_Y, NOW_W, NOW_H) &&
+        m_last_scan.view_count > 0 && has_now_track()) {
+        open_player_from_list();
     }
 }
 
@@ -1006,10 +1017,8 @@ void MusicApp::handle_player_tap(int16_t x, int16_t y)
     if (hit_rect(x, y, P_LIST_X, P_MODE_Y, P_LIST_W, P_MODE_H)) {
         m_view = View::LIST;
         m_overlay = Overlay::NONE;
-        if (m_have_status) {
-            m_page = (uint16_t)(m_last_status.view_index / ROW_COUNT);
-        }
-        clamp_page();
+        /* 切回列表时把正在播放的曲目滚到可见。 */
+        m_pending_scroll_to_current = true;
         m_need_rebuild = true;
     }
 }
@@ -1033,7 +1042,6 @@ void MusicApp::handle_type_menu_tap(int16_t x, int16_t y)
                 set_notice("Filter failed", 3000);
             }
             m_overlay = Overlay::NONE;
-            m_page = 0;
             m_need_rebuild = true;
         } else {
             m_menu_type = (i == 1) ? MUSIC_FILTER_ARTIST
@@ -1093,7 +1101,6 @@ void MusicApp::handle_group_menu_tap(int16_t x, int16_t y)
         return;
     }
     m_overlay = Overlay::NONE;
-    m_page = 0;
     m_need_rebuild = true;
 }
 
@@ -1157,30 +1164,100 @@ void MusicApp::open_player_from_list()
     m_need_rebuild = true;
 }
 
+void MusicApp::play_track(uint16_t index)
+{
+    esp_err_t err = music_service_play(index);
+    if (err == ESP_OK) {
+        m_view = View::PLAYER;
+        reset_player_cache();
+        m_need_rebuild = true;
+    } else if (err == ESP_ERR_NOT_SUPPORTED) {
+        set_notice("AAC playback not supported", 4000);
+    } else {
+        set_notice("Playback failed", 3000);
+    }
+}
+
+void MusicApp::sync_list_state()
+{
+    if (!m_list_active) {
+        return;
+    }
+
+    uint16_t count = m_have_scan ? m_last_scan.view_count : 0;
+    if (count != m_disp_list_count) {
+        m_list.set_count(count);
+        m_disp_list_count = count;
+    }
+
+    m_list.set_selected(current_view_index());
+
+    bool has_now = has_now_track();
+    if (has_now != m_disp_has_now) {
+        if (m_h_now_bg != nullptr) {
+            (void)ui_draw_set_visible(m_h_now_bg, has_now);
+        }
+        if (m_h_now_label != nullptr) {
+            (void)ui_draw_set_visible(m_h_now_label, has_now);
+        }
+        m_disp_has_now = has_now;
+    }
+}
+
+int MusicApp::current_view_index() const
+{
+    if (!m_have_status || m_last_status.state == MUSIC_STATE_STOPPED) {
+        return -1;
+    }
+    uint16_t count = m_have_scan ? m_last_scan.view_count : 0;
+    if (m_last_status.view_index >= count) {
+        return -1;
+    }
+    return (int)m_last_status.view_index;
+}
+
+bool MusicApp::has_now_track() const
+{
+    return m_have_status && m_last_status.track.path[0] != '\0' &&
+           m_last_status.state != MUSIC_STATE_STOPPED;
+}
+
+void MusicApp::list_binder(void *ctx, int index, char *primary, size_t primary_cap,
+                           char *secondary, size_t secondary_cap)
+{
+    if (primary != nullptr && primary_cap > 0) {
+        primary[0] = '\0';
+    }
+    if (secondary != nullptr && secondary_cap > 0) {
+        secondary[0] = '\0';
+    }
+    if (ctx == nullptr || index < 0 || primary == nullptr || secondary == nullptr) {
+        return;
+    }
+
+    music_track_t track;
+    if (music_service_get_track((uint16_t)index, &track) != ESP_OK) {
+        /* 取不到就留空行；本回调每帧都会执行，不能打日志。 */
+        return;
+    }
+    copy_fit(primary, primary_cap, track.title, 24);
+    copy_fit(secondary, secondary_cap, track.artist, 42);
+}
+
 void MusicApp::set_notice(const char *text, uint32_t duration_ms)
 {
     copy_str(m_notice, sizeof(m_notice), text);
     m_notice_until_ms = now_ms() + duration_ms;
-    m_need_rebuild = true;
-}
 
-void MusicApp::clamp_page()
-{
-    uint16_t pages = page_count();
-    if (pages == 0) {
-        m_page = 0;
-    } else if (m_page >= pages) {
-        m_page = (uint16_t)(pages - 1);
+    /* 提示条已存在时就地改写；不在这里置 m_need_rebuild，避免滚动位置被重置。
+       句柄为空（浮层/播放页）时由下一次 build_list() 画出。 */
+    if (m_h_notice != nullptr) {
+        char notice[64];
+        copy_fit(notice, sizeof(notice), m_notice, 28);
+        if (ui_draw_text_update(m_h_notice, notice) == ESP_OK) {
+            (void)ui_draw_set_visible(m_h_notice, true);
+        }
     }
-}
-
-uint16_t MusicApp::page_count() const
-{
-    uint16_t count = m_have_scan ? m_last_scan.view_count : 0;
-    if (count == 0) {
-        return 1;
-    }
-    return (uint16_t)((count + ROW_COUNT - 1) / ROW_COUNT);
 }
 
 uint16_t MusicApp::group_page_count() const

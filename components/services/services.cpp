@@ -21,6 +21,7 @@
 #include "board_config.h"
 #include "lvgl.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 
 static const char *TAG = "SERVICES";
 
@@ -311,6 +312,11 @@ esp_err_t services_init_all(void) {
         ESP_LOGW(TAG, "下发已保存的音量失败");
     }
 
+    /* 蓝牙：失败只告警。控制中心的蓝牙页会显示 Off，认证器与其余界面照常工作。 */
+    if (ble_service_init() != ESP_OK) {
+        ESP_LOGW(TAG, "BleService 初始化失败——控制中心蓝牙不可用");
+    }
+
     /* BOOT 键服务：button_hal 已在 hal_init_all() 里就绪。 */
     if (button_service_init() != ESP_OK) {
         ESP_LOGW(TAG, "ButtonService 初始化失败——BOOT 键事件不可用");
@@ -334,6 +340,9 @@ esp_err_t services_init_all(void) {
         ESP_LOGW(TAG, "MusicService 初始化失败——音乐播放器不可用");
     }
 
-    ESP_LOGI(TAG, "全部系统服务初始化完成");
+    ESP_LOGI(TAG, "全部系统服务初始化完成（内部 RAM 空闲 %u，最大连续块 %u；PSRAM 空闲 %u）",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     return ESP_OK;
 }

@@ -37,6 +37,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 
+#include "event_bus.h"
 #include "hal_layer/audio_hal.h"
 #include "hal_layer/storage_hal.h"
 #include "minimp3_adapter.h"
@@ -118,6 +119,15 @@ static int16_t           *s_pcm_mono;
 static music_status_t     s_status;
 static uint8_t            s_volume;
 static uint32_t           s_rng;
+/**
+ * 闹钟触发的"立即停止播放"请求。
+ *
+ * @details 事件回调可能运行在 TimerService 的任务上，因此回调只做两件事：
+ *          置这个标志、往播放队列投递一条 STOP 命令。真正的状态修改、文件
+ *          关闭与音频租约归还都在播放任务里完成。标志在每次 play_stream()
+ *          开始时清除，避免把"上一次空闲时收到的请求"误用到下一次播放。
+ */
+static volatile bool      s_alarm_stop_requested;
 
 /* ========================================================================= */
 /*                              小工具                                       */
@@ -134,6 +144,36 @@ static void unlock_state(void)
 {
     if (s_mutex != NULL) {
         xSemaphoreGive(s_mutex);
+    }
+}
+
+/**
+ * @brief EVENT_TIMER_ALARM_FIRED 的回调：让音乐给闹钟让出音频通路
+ *
+ * @details
+ * 传入参数：
+ *   - event_msg: [in] 事件消息（只关心闹钟触发）
+ *   - user_ctx: [in] 未使用
+ * 做哪些处理：**不在回调里直接停任务或操作 codec**——回调运行在 TimerService
+ *            的任务上。这里只置一个停止标志，并往播放队列投递一条 STOP 命令；
+ *            播放任务会在下一帧检查它，退出播放循环并归还音频租约。
+ *            闹钟关闭后音乐不会自动恢复。
+ * 返回哪些值：无
+ */
+static void on_timer_alarm_fired(const event_message_t *event_msg, void *user_ctx)
+{
+    (void)user_ctx;
+    if (event_msg == NULL || event_msg->event_id != EVENT_TIMER_ALARM_FIRED) {
+        return;
+    }
+
+    s_alarm_stop_requested = true;
+    if (s_play_q != NULL) {
+        music_cmd_t cmd = {
+            .type = MUSIC_CMD_STOP,
+            .index = 0,
+        };
+        (void)xQueueSend(s_play_q, &cmd, 0);
     }
 }
 
@@ -611,13 +651,16 @@ static bool parse_mp3_frame_header(const uint8_t *p, uint32_t *bitrate_kbps,
  *   - start: [in] 音频数据起点
  *   - file_size: [in] 文件字节数
  *   - bitrate_kbps: [out] 首个帧的码率
- * 做哪些处理：最多扫描 8 KB，跳过标签之间的填充字节。
+ *   - sample_rate: [out] 首个帧的采样率（Hz）
+ *   - frame_off: [out] 首个帧的文件偏移（用于读 Xing/VBRI 头）
+ * 做哪些处理：最多扫描 4 KB，跳过标签之间的填充字节。
  * 返回哪些值：
  *   - true: 找到
  *   - false: 没找到
  */
 static bool find_first_mp3_frame(FILE *f, long start, long file_size,
-                                 uint32_t *bitrate_kbps)
+                                 uint32_t *bitrate_kbps, uint32_t *sample_rate,
+                                 long *frame_off)
 {
     if (start < 0 || start >= file_size) {
         return false;
@@ -639,10 +682,78 @@ static bool find_first_mp3_frame(FILE *f, long start, long file_size,
     for (size_t i = 0; i + 4 <= got; i++) {
         uint32_t srate = 0;
         if (parse_mp3_frame_header(s_scan_io + i, bitrate_kbps, &srate)) {
+            if (sample_rate != NULL) {
+                *sample_rate = srate;
+            }
+            if (frame_off != NULL) {
+                *frame_off = start + (long)i;
+            }
             return true;
         }
     }
     return false;
+}
+
+/**
+ * @brief 从 Xing/Info/VBRI 头取精确时长
+ *
+ * @details
+ * 传入参数：
+ *   - f: [in] 已打开的文件
+ *   - frame_off: [in] 第一个 MP3 帧（通常就是 Xing/Info 帧）的文件偏移
+ *   - sample_rate: [in] 该帧的采样率（Hz）
+ *   - duration_ms: [out] 解析出的时长（毫秒）
+ * 做哪些处理：
+ *   1. 按 MPEG 版本与声道模式跳过帧头后的边信息，定位 Xing/Info 标签；
+ *   2. flags 含 FRAMES 位时读帧数，按每帧采样数换算成毫秒；
+ *   3. 没有 Xing 时按固定偏移 36 上的 VBRI 头取帧数。
+ * 返回哪些值：
+ *   - true: 拿到帧数并算出时长
+ *   - false: 没有 VBR 头，或帧数字段不可用（调用方退回码率估算）
+ */
+static bool mp3_duration_from_vbr_header(FILE *f, long frame_off,
+                                         uint32_t sample_rate,
+                                         uint32_t *duration_ms)
+{
+    uint8_t h[64];
+    if (fseek(f, frame_off, SEEK_SET) != 0 ||
+        fread(h, 1, sizeof(h), f) != sizeof(h)) {
+        return false;
+    }
+
+    /* 帧头之后是边信息，长度由版本和声道模式决定：MPEG1 单声道 17 字节、
+     * 立体声 32 字节；MPEG2/2.5 分别是 9 与 17 字节。Xing/Info 紧随其后。 */
+    int version = (h[1] >> 3) & 0x03;   /* 3=MPEG1, 2=MPEG2, 0=MPEG2.5 */
+    bool mono = ((h[3] >> 6) & 0x03) == 3;
+    size_t side_info = (version == 3) ? (mono ? 17u : 32u) : (mono ? 9u : 17u);
+    size_t tag_off = 4 + side_info;
+    if (tag_off + 12 > sizeof(h)) {
+        return false;
+    }
+
+    uint32_t frames = 0;
+    if (memcmp(h + tag_off, "Xing", 4) == 0 || memcmp(h + tag_off, "Info", 4) == 0) {
+        uint32_t flags = be32(h + tag_off + 4);
+        if ((flags & 0x00000001u) == 0) {
+            return false;
+        }
+        frames = be32(h + tag_off + 8);
+    } else if (memcmp(h + 36, "VBRI", 4) == 0) {
+        frames = be32(h + 36 + 14);
+    } else {
+        return false;
+    }
+
+    if (frames == 0 || sample_rate == 0) {
+        return false;
+    }
+    uint32_t samples_per_frame = (version == 3) ? 1152u : 576u;
+    uint64_t ms = (uint64_t)frames * samples_per_frame * 1000u / sample_rate;
+    if (ms == 0 || ms > 0xFFFFFFFFull) {
+        return false;
+    }
+    *duration_ms = (uint32_t)ms;
+    return true;
 }
 
 /**
@@ -654,8 +765,9 @@ static bool find_first_mp3_frame(FILE *f, long start, long file_size,
  *   - file_size: [in] 文件字节数
  *   - track: [in,out] 记录（path/folder/format 已填好）
  *   - name: [in] 文件名，用于标题兜底
- * 做哪些处理：ID3v2 → ID3v1 → 文件名；时长优先用 TLEN，否则按首个帧的
- *            码率与音频数据字节数估算。缺字段的艺术家/专辑填 Unknown。
+ * 做哪些处理：ID3v2 → ID3v1 → 文件名；时长优先用 Xing/Info/VBRI 头里的
+ *            帧数，其次 ID3 的 TLEN，否则按首个帧的码率与音频数据字节数估算。
+ *            缺字段的艺术家/专辑填 Unknown。
  * 返回哪些值：无
  */
 static void scan_mp3_file(FILE *f, long file_size, music_track_t *track,
@@ -675,19 +787,28 @@ static void scan_mp3_file(FILE *f, long file_size, music_track_t *track,
         copy_text(track->album, sizeof(track->album), "Unknown Album");
     }
 
-    if (!has_tlen || track->duration_ms == 0) {
-        uint32_t bitrate = 0;
-        if (find_first_mp3_frame(f, audio_start, file_size, &bitrate)) {
-            long audio_bytes = file_size - audio_start;
-            if (has_v1) {
-                audio_bytes -= 128;
-            }
-            if (audio_bytes > 0 && bitrate > 0) {
-                /* 码率单位是 kbps：字节数 × 8 / kbps 正好得到毫秒。 */
-                uint64_t ms = (uint64_t)audio_bytes * 8u / (uint64_t)bitrate;
-                if (ms > 0 && ms <= 0xFFFFFFFFull) {
-                    track->duration_ms = (uint32_t)ms;
-                }
+    uint32_t bitrate = 0;
+    uint32_t sample_rate = 0;
+    long frame_off = -1;
+    bool has_frame = find_first_mp3_frame(f, audio_start, file_size, &bitrate,
+                                          &sample_rate, &frame_off);
+    uint32_t vbr_ms = 0;
+    if (has_frame &&
+        mp3_duration_from_vbr_header(f, frame_off, sample_rate, &vbr_ms)) {
+        /* Xing/Info/VBRI 头里的帧数是精确值，优先于 ID3 的 TLEN：TLEN 常缺失，
+         * 而且 VBR 文件的第一个帧就是 Xing 头帧，它声明的码率往往是最低档
+         * （如 32 kbps），拿它当整首的平均码率会把时长放大好几倍。 */
+        track->duration_ms = vbr_ms;
+    } else if (track->duration_ms == 0) {
+        long audio_bytes = file_size - audio_start;
+        if (has_v1) {
+            audio_bytes -= 128;
+        }
+        if (has_frame && audio_bytes > 0 && bitrate > 0) {
+            /* 码率单位是 kbps：字节数 × 8 / kbps 正好得到毫秒。 */
+            uint64_t ms = (uint64_t)audio_bytes * 8u / (uint64_t)bitrate;
+            if (ms > 0 && ms <= 0xFFFFFFFFull) {
+                track->duration_ms = (uint32_t)ms;
             }
         }
     }
@@ -1150,13 +1271,22 @@ static void index_file(const char *path, const char *dir, const char *name,
     }
 
     lock_state();
+    bool added = false;
+    uint16_t indexed = 0;
     if (s_track_count < MUSIC_MAX_TRACKS) {
         s_tracks[s_track_count++] = track;
+        indexed = s_track_count;
+        added = true;
     } else if (s_index_overflow_logged < 2) {
         s_index_overflow_logged++;
         ESP_LOGW(TAG, "曲目数超过上限 %d，多余文件不会进入索引", MUSIC_MAX_TRACKS);
     }
     unlock_state();
+
+    /* 日志放在锁外：串口输出慢，不能占着状态锁。 */
+    if (added && (indexed % 50) == 0) {
+        ESP_LOGI(TAG, "扫描进度：已索引 %u 条", (unsigned)indexed);
+    }
 }
 
 /**
@@ -1277,6 +1407,8 @@ static void run_scan(void)
     s_group_overflow_logged = 0;
     s_scan_error[0] = '\0';
     unlock_state();
+
+    ESP_LOGI(TAG, "开始扫描 SD 卡：%s", root);
 
     esp_err_t err = scan_directory(root, 0);
 
@@ -1411,7 +1543,21 @@ static void play_stream(uint16_t start_index)
     uint32_t opened_rate = 0;
     FILE *file = NULL;
 
+    /* 上一次空闲期间收到的闹钟请求不应误伤这一次用户主动发起的播放；
+       真正需要停止的请求还会以 STOP 命令的形式留在队列里。 */
+    s_alarm_stop_requested = false;
+
     for (;;) {
+        /* 闹钟触发：回调只置标志/投递命令，这里是真正停下并归还租约的地方。 */
+        if (s_alarm_stop_requested) {
+            s_alarm_stop_requested = false;
+            lock_state();
+            s_status.state = MUSIC_STATE_STOPPED;
+            s_status.error_msg[0] = '\0';
+            unlock_state();
+            goto cleanup;
+        }
+
         /* ---- 取目标曲目 ---- */
         music_track_t track;
         music_playback_state_t state;
@@ -1476,6 +1622,13 @@ static void play_stream(uint16_t start_index)
                 }
             }
             if (want_stop) {
+                /* 普通 Stop 已经由 music_service_stop() 改过状态；闹钟回调
+                   投递的 STOP 没有这一步，因此在这里统一落状态，保证界面
+                   看到的是 STOPPED 而不是残留的 PLAYING。 */
+                lock_state();
+                s_status.state = MUSIC_STATE_STOPPED;
+                s_status.error_msg[0] = '\0';
+                unlock_state();
                 goto cleanup;
             }
             if (want_restart) {
@@ -1716,7 +1869,10 @@ esp_err_t music_service_init(void)
     }
     if (xTaskCreate(playback_task, "music_play", MUSIC_PLAY_TASK_STACK, NULL,
                     MUSIC_PLAY_TASK_PRIO, &s_play_task_handle) != pdPASS) {
-        ESP_LOGE(TAG, "播放任务创建失败");
+        ESP_LOGE(TAG, "播放任务创建失败（栈 %u 字节；内部内存空闲 %u，最大连续块 %u）",
+                 (unsigned)MUSIC_PLAY_TASK_STACK,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         s_play_task_handle = NULL;
         init_err = ESP_ERR_INVALID_STATE;
         goto fail;
@@ -1726,6 +1882,7 @@ esp_err_t music_service_init(void)
     s_filter_value[0] = '\0';
     s_scan_state = MUSIC_SCAN_IDLE;
     s_scan_error[0] = '\0';
+    s_alarm_stop_requested = false;
     memset(&s_status, 0, sizeof(s_status));
     s_status.state = MUSIC_STATE_STOPPED;
     s_status.mode = MUSIC_MODE_SEQUENTIAL;
@@ -1739,6 +1896,16 @@ esp_err_t music_service_init(void)
     s_status.volume = s_volume;
 
     s_ready = true;
+
+    /* 闹钟触发时主动停止播放并归还音频租约（服务之间只通过 event_bus
+       通信，这里不 include TimerService.h）。订阅失败只影响"闹钟响时音乐
+       还在播"这一种冲突，因此只告警。 */
+    esp_err_t sub_err = event_bus_subscribe(EVENT_TIMER_ALARM_FIRED,
+                                            on_timer_alarm_fired, NULL);
+    if (sub_err != ESP_OK) {
+        ESP_LOGW(TAG, "订阅闹钟触发事件失败: %s——闹钟响时音乐不会自动停止",
+                 esp_err_to_name(sub_err));
+    }
 
     esp_err_t scan_err = music_service_start_scan();
     if (scan_err != ESP_OK) {
@@ -1860,6 +2027,31 @@ esp_err_t music_service_get_track(uint16_t view_index, music_track_t *out)
     *out = s_tracks[s_view[view_index]];
     unlock_state();
     return ESP_OK;
+}
+
+esp_err_t music_service_get_title_by_path(const char *path, char *out, size_t out_len)
+{
+    if (path == NULL || path[0] == '\0' || out == NULL || out_len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    out[0] = '\0';
+    if (!s_ready) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* 全量索引（不只是当前筛选视图）：闹钟保存的铃声可能落在一个已经被
+       筛掉的专辑里，但那不影响按路径找到它的标题。 */
+    esp_err_t result = ESP_ERR_NOT_FOUND;
+    lock_state();
+    for (uint16_t i = 0; i < s_track_count; i++) {
+        if (strcmp(s_tracks[i].path, path) == 0) {
+            copy_text(out, out_len, s_tracks[i].title);
+            result = ESP_OK;
+            break;
+        }
+    }
+    unlock_state();
+    return result;
 }
 
 esp_err_t music_service_set_filter(music_filter_type_t type, const char *value)

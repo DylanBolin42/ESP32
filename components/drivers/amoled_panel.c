@@ -25,9 +25,18 @@ static const char *TAG = "AMOLED_DRV";
 /** 显示屏挂在哪条 SPI 总线上。SPI2 是通用的外设总线，SPI0/1 被 flash 占用。 */
 #define LCD_HOST                SPI2_HOST
 
-/** 单次 DMA 传输上限。整屏一次传完：之前按 80 行分块，330 KB 会被拆成 6 笔，
- *  每笔都有排队与中断开销，实测整屏刷新 25 ms，远高于理论值。 */
-#define LCD_MAX_TRANSFER_BYTES  (BOARD_LCD_WIDTH * BOARD_LCD_HEIGHT * sizeof(uint16_t))
+/** 单笔 SPI 事务的字节上限。
+ *
+ *  esp_lcd 按这个上限把一次整屏刷新拆成多笔事务（各笔之间保持 CS 有效，
+ *  对面板仍是一次完整刷新）。不能设成整屏字节数：ESP32-S3 的 GPSPI DMA
+ *  访问不到 PSRAM —— 内部 `spi_master.c` 会为 tx_buffer 在内部 RAM 里
+ *  分配一块同样大小的临时 DMA 缓冲再 memcpy。整屏是 329728 字节，
+ *  这要求内部 RAM 里有一块连续的 322 KB 空闲区间；BLE 初始化吃掉内部
+ *  RAM 之后这块就分配不出来，每笔传输都返回 ESP_ERR_NO_MEM
+ *  （现象是屏一直黑、日志刷 `整屏传输失败: ESP_ERR_NO_MEM`）。
+ *  实测 BLE 上线后内部 DMA 最大空闲块只剩 31 KB（低于 32 KB 一个块），
+ *  所以这里取 16 KB，留一倍余量；整屏 21 笔事务的开销可以接受。 */
+#define LCD_MAX_TRANSFER_BYTES  (16 * 1024)
 
 /** 控制器亮度命令，参数 1 字节，取值 0x00-0xFF。 */
 #define LCD_CMD_BRIGHTNESS      0x51

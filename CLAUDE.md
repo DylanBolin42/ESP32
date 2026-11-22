@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ESP-IDF firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.8** desktop terminal (ESP32-S3R8, 8 MB PSRAM, 16 MB flash, 368×448 AMOLED with a **CO5300** controller, FT3168 touch behind a TCA9554 IO expander, AXP2101 PMIC, PCF85063 RTC, ES8311 codec).
 
-What the device actually does today: it is a **FIDO2 / CTAP2.1 passkey authenticator** over USB HID (`components/ctap2/`, wired to the board by `main/ctap2_glue.c`), with a touchscreen UI that shows the relying party and asks for user presence (`components/services/ui_prompt.c`), **plus a desktop-terminal app layer** driven by `AppManager`: a clock home screen, an app menu, a pull-down control center (brightness / volume / battery), countdown / stopwatch / alarms, and an SD-card music player (MP3 playback, M4A metadata only). The clock home screen (`"home"`) is the default foreground app.
+What the device actually does today: it is a **FIDO2 / CTAP2.1 passkey authenticator** over USB HID (`components/ctap2/`, wired to the board by `main/ctap2_glue.c`), with a touchscreen UI that shows the relying party and asks for user presence (`components/services/ui_prompt.c`), **plus a desktop-terminal app layer** driven by `AppManager`: a clock home screen (2 s hold opens a wheel time picker), an app menu, a pull-down control center (brightness / volume / battery / **BLE scan and connect**), countdown / stopwatch, alarms with weekday repeat and an SD-card ringtone, and an SD-card music player with a drag-scroll track list (MP3 playback, M4A metadata only). An alarm covers whatever is on screen with a full-screen `ring` app. The clock home screen (`"home"`) is the default foreground app.
 
 The authenticator path is unchanged by that app layer: while a security prompt is on screen, `ui_input` and `ButtonService` stop publishing events so touch and BOOT belong to CTAP2.
 
@@ -77,14 +77,14 @@ Most "add a thing" tasks touch a specific list in addition to the new file:
 
 ### Known gaps
 
-`components/hal_layer/include/hal_layer/{wifi}_hal.h` declares functions but has **no `.c` file**, is absent from `components/hal_layer/CMakeLists.txt`, and is not called by `hal_init_all()`. `imu_hal` and `storage_hal` are now implemented and wired.
+`components/hal_layer/include/hal_layer/{wifi}_hal.h` declares functions but has **no `.c` file**, is absent from `components/hal_layer/CMakeLists.txt`, and is not called by `hal_init_all()`. `imu_hal`, `storage_hal` and `ble_hal` are implemented and wired; `ble_hal` wraps **NimBLE in central-only mode** (scan / connect / disconnect), enabled by `CONFIG_BT_ENABLED` + `CONFIG_BT_NIMBLE_ENABLED` in `sdkconfig.defaults`. Bluetooth is not a driving feature: `hal_init_all()` only warns when BLE init fails and the control center shows `Off`.
 
 `usb_hal` is the exception: it **is** implemented (`components/hal_layer/usb_hal.c`), but `usb_hal_init()` is called from the CTAP2 assembly point (`main/ctap2_usb_glue.c:84`), **not** from `hal_init_all()`. The upstream report callback has to be registered before init — the host may start sending reports the instant it enumerates.
 
 Remaining stubs that still return success while doing nothing visible:
 
 - `ui_service_show_toast()` only logs; no toast is drawn. `EVENT_NOTIFICATION_POSTED` therefore has no on-screen effect (including the boot notification in `main/main.cpp`).
-- The `*Service.h` headers left over from the original scaffold (`AIService`, `NetworkService`, `OTAService`, `USBService`, `LinuxMonitorService`, `DisplayService`, `AudioService`) have no implementations. `DeviceService` / `ImuService` / `TimerService` / `MusicService` are the real ones.
+- The `*Service.h` headers left over from the original scaffold (`AIService`, `NetworkService`, `OTAService`, `USBService`, `LinuxMonitorService`, `DisplayService`, `AudioService`) have no implementations. `DeviceService` / `ImuService` / `TimerService` / `MusicService` / `BleService` are the real ones.
 - `AppManager::getState()`-style pause/resume exists but nothing pauses an app in practice.
 - If you write documentation or a boot message, describe what the firmware **does**, not the scaffolding that exists.
 
@@ -98,16 +98,20 @@ Because dispatch is synchronous, the `data` pointer is only valid for the durati
 
 ## UI / LVGL isolation
 
-Business apps must **never** `#include "lvgl.h"`, call `lv_*`, or include `hal_layer/` / `drivers/` headers. Screen content goes through `components/services/include/services/ui_draw.h`, which exposes exactly four primitives on an app canvas (`ui_canvas_handle_t` from `ui_service_create_app_canvas()`):
+Business apps must **never** `#include "lvgl.h"`, call `lv_*`, or include `hal_layer/` / `drivers/` headers. Screen content goes through `components/services/include/services/ui_draw.h`, which exposes exactly six primitives on an app canvas (`ui_canvas_handle_t` from `ui_service_create_app_canvas()`):
 
 - `ui_draw_rect(&r)` — filled / rounded rect, circle when `radius ≥ h/2` and `w == h`
 - `ui_draw_text(&t, text)` — four font sizes (14/24/28/48), left/center/right anchoring
-- `ui_draw_create_layer(w, h, &pixels)` — full-screen RGB565 PSRAM layer for per-pixel animation (the clock dust), flushed with `ui_draw_layer_flush()`
+- `ui_draw_create_layer(w, h, &pixels)` — full-screen RGB565 PSRAM layer for per-pixel animation, flushed with `ui_draw_layer_flush()`
 - `ui_draw_reset()` — drop the canvas contents (rebuild-on-change)
+- `ui_draw_move(item, x, y)` — reposition an existing object, re-applying its creation-time anchor
+- `ui_draw_set_visible(item, visible)` — show/hide without destroying
 
-These are **retained mode**: every call creates a real object, so create static UI once in `init()`, update changing values with `ui_draw_text_update()` / `ui_draw_rect_update()`, and only `ui_draw_reset()` when the screen layout truly changes. Never create objects unconditionally in `update()`/`draw()` — those run on every main-loop iteration.
+These are **retained mode**: every call creates a real object, so create static UI once in `init()`, update changing values with `ui_draw_text_update()` / `ui_draw_rect_update()` / `ui_draw_move()`, and only `ui_draw_reset()` when the screen layout truly changes. Never create objects unconditionally in `update()`/`draw()` — those run on every main-loop iteration.
 
-Device data reaches an app only through services (never HAL): `DeviceService` (brightness/volume), `ImuService`, `RTCService`, `BatteryService`, `TimerService`, `MusicService`, `SettingsService`.
+Reusable app-level widgets live in `components/apps/include/UiWidgets.h`: `UiWheel` (vertical scroll wheel used by clock / countdown / alarm time pickers) and `UiScrollList` (drag-scroll list with snap and scrollbar). They are built from the primitives above — no LVGL widgets — by keeping a fixed set of visible row objects and moving them each frame. Call `update()` on them every frame or the snap animation never advances. While a wheel is being dragged, `on_touch_move()` owns its position; `update()` must only run the snap/inertia animation after release, otherwise the animation pulls the wheel back toward the touch-down position every frame (that was the "one step per gesture / jitter at the edge" bug). Row text is produced by a callback, so lists of thousands of entries cost no extra memory. The list does not clip: its height must be an exact multiple of `row_h`.
+
+Device data reaches an app only through services (never HAL): `DeviceService` (brightness/volume), `ImuService`, `RTCService`, `BatteryService`, `TimerService`, `MusicService`, `BleService`, `SettingsService`.
 
 Still `UIService` that owns the rest of the LVGL surface:
 
@@ -119,7 +123,7 @@ Still `UIService` that owns the rest of the LVGL surface:
 
 `UIService` is the sole LVGL caller; it bridges to `components/third_party/lvgl_adapter.{h,c}`. LVGL **9.6** is pulled in by the IDF Component Manager (`lvgl/lvgl: ^9.6.0` in `components/services/idf_component.yml`) and is **not** vendored into the repo. The screen is driven by `components/services/ui_prompt.c` (idle screen, security prompt, result screens) plus the active app's canvas.
 
-Rendering is **partial render into two 40-line PSRAM buffers, then one full-screen transfer** per frame from a separate PSRAM composite buffer. Arbitrary small windows produce torn edges on this panel; a full-screen window is stable (~50 fps, ~14.7 ms per transfer at 80 MHz QSPI). Any `lv_*` call must stay on the main-task `ui_service_update()` path — the prompt API only sets flags so it can be called from the CTAP2 worker task.
+Rendering is **partial render into two 40-line PSRAM buffers, then one full-screen transfer** per frame from a separate PSRAM composite buffer. Arbitrary small windows produce torn edges on this panel; a full-screen window is stable (~50 fps). The full-screen window is sent as several SPI transactions of at most **16 KB** (`LCD_MAX_TRANSFER_BYTES` in `components/drivers/amoled_panel.c`): ESP32-S3 GPSPI DMA cannot read PSRAM, so `spi_master` first allocates a temporary internal-RAM DMA buffer of the same size, and with BLE enabled the largest free internal DMA block is only ~31 KB — a single 322 KB transfer returns `ESP_ERR_NO_MEM` every frame and the panel never lights. Any `lv_*` call must stay on the main-task `ui_service_update()` path — the prompt API only sets flags so it can be called from the CTAP2 worker task.
 
 `lv_font_conv` output must be generated with `--no-compress`: `LV_USE_FONT_COMPRESSED` is off by default, and compressed glyphs otherwise render as silently blank.
 
@@ -132,11 +136,16 @@ Rendering is **partial render into two 40-line PSRAM buffers, then one full-scre
 | Event | Default action |
 | :--- | :--- |
 | `EVENT_KEY_BOOT_UP` (short press) | in `home` → switch to `menu`; anywhere else → switch to `home` |
-| `EVENT_KEY_BOOT_LONG` (≥ 800 ms) | not in `home` → switch to `home`, and swallow the following `BOOT_UP` |
+| `EVENT_KEY_BOOT_LONG` (≥ 800 ms) | not in `home` → switch to `home`, and swallow the following `BOOT_UP`; ignored while `ring` is active (the ring screen is modal) |
 | `EVENT_UI_SWIPE_DOWN` | not in `control` → switch to `control` |
-| `EVENT_UI_SWIPE_UP` | not in `home` → switch to `home` |
+| `EVENT_UI_SWIPE_RIGHT` | not in `home` → switch to `home`; apps with horizontal drags (control-center sliders) consume it themselves |
+| `EVENT_UI_TOUCH_LONG_PRESS` | no default action, forwarded to the app |
 
 BOOT's app-level meaning is bound to **release**, not press: long-press is the global "back to home" escape hatch. That exists because apps like `countdown` consume every BOOT press for start/pause, and without it there is no way out of such a screen — found during on-device verification, not by reading the code.
+
+`EVENT_UI_TOUCH_LONG_PRESS` fires once after a 2 s hold and the following `TOUCH_UP` is **suppressed**, so an app never has to tell "long press" from "long press then release". Every tap-to-edit entry point (clock face, countdown time, alarm row) is bound to it; a single tap only selects or toggles.
+
+`ring` is not a menu entry (`menu_app.cpp` skips it): `AppManager` switches to it on `EVENT_TIMER_ALARM_FIRED` and back to whatever was on screen when it is dismissed.
 
 The names live in `namespace AppNames` (`home` / `menu` / `control`); the manager never includes a concrete app's header. An app must call `AppManager::requestSwitchTo()` from its own event callback — calling `switchToApp()` there would destroy the app while its own call stack is still on it.
 

@@ -1,19 +1,23 @@
 /**
  * @file ui_input.c
- * @brief 主界面边缘手势识别（从顶部下拉 / 从底部上滑）
+ * @brief 触摸输入解析：边缘手势、长按与触摸点事件
  *
  * @details
  * 状态机只在主任务上推进（ui_service_update() 每 ~10 ms 调用一次），
- * 因此不需要加锁。识别发生在"松开"这一刻：只看起点与终点的净位移，
+ * 因此不需要加锁。手势识别发生在"松开"这一刻：只看起点与终点的净位移，
  * 不关心中间路径，避免用户手指轻微抖动导致误判。
+ *
+ * 长按识别发生在**按住期间**：满 2 秒即发布一次 EVENT_UI_TOUCH_LONG_PRESS，
+ * 并抑制本次按压的 EVENT_UI_TOUCH_UP。这样"进入编辑"这类动作只需要响应
+ * 长按事件，不必再猜松开那一下算不算长按的尾巴。
  */
 
 #include "services/ui_input.h"
 #include "services/ui_events.h"
 #include "hal_layer/touch_hal.h"
-#include "board_config.h"
 #include "event_bus.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -21,12 +25,18 @@ static const char *TAG = "UI_INPUT";
 
 /** 从顶部多少像素内开始算"下拉"手势 */
 #define SWIPE_TOP_ZONE_PX    60
-/** 从底部多少像素内开始算"上滑"手势 */
-#define SWIPE_BOTTOM_ZONE_PX 80
-/** 纵向至少移动多少像素才算滑动 */
+/** 纵向至少移动多少像素才算下拉 */
 #define SWIPE_MIN_DY_PX      80
-/** 横向移动超过这个值就不算纯纵向滑动 */
+/** 下拉手势允许的最大横向位移（超过就是横向滑动） */
 #define SWIPE_MAX_DX_PX      80
+/** 横向右滑至少移动多少像素才算返回手势 */
+#define SWIPE_MIN_DX_PX      100
+/** 横向右滑允许的最大纵向位移 */
+#define SWIPE_MAX_DY_PX      60
+/** 按住多久算长按（应用层的"点一下进入编辑"一律改成长按 2 秒） */
+#define LONG_PRESS_MS        2000
+/** 长按期间允许的手指抖动半径；超过就当作滑动，不再判长按 */
+#define LONG_PRESS_TOL_PX    24
 
 /** 事件发送者标识（UI 手势输入） */
 #define UI_INPUT_SENDER_ID   0x0003u
@@ -37,6 +47,8 @@ static int32_t s_start_x;       /**< 按下起点 */
 static int32_t s_start_y;
 static int32_t s_last_x;        /**< 最近一次按下的坐标 */
 static int32_t s_last_y;
+static int64_t s_down_us;       /**< 按下时刻（esp_timer 单调微秒） */
+static bool    s_long_fired;    /**< 本次按压已经发过长按事件 */
 static bool    s_read_error;    /**< 上一次触摸读取是否失败（用于只警告一次） */
 static volatile bool s_prompt_active; /**< 安全弹窗是否在屏幕上（由事件总线更新） */
 
@@ -62,6 +74,8 @@ static void on_security_prompt_event(const event_message_t *event_msg, void *use
 
 esp_err_t ui_input_init(void) {
     s_prompt_active = false;
+    s_tracking = false;
+    s_long_fired = false;
     esp_err_t err = event_bus_subscribe(EVENT_SECURITY_PROMPT_SHOWN,
                                         on_security_prompt_event, NULL);
     if (err != ESP_OK) {
@@ -76,7 +90,7 @@ esp_err_t ui_input_init(void) {
  *
  * @details
  * 传入参数：
- *   - event_id: [in] EVENT_UI_TOUCH_DOWN / MOVE / UP
+ *   - event_id: [in] EVENT_UI_TOUCH_DOWN / MOVE / UP / LONG_PRESS
  *   - x / y: [in] 屏幕坐标
  * 做哪些处理：安全弹窗活跃时不发布——那段时间的触摸属于 CTAP2 的确认流程，
  *            App 不该收到。载荷是栈上变量，靠 event_bus 的同步分发保证
@@ -118,13 +132,18 @@ static void publish_gesture(uint32_t event_id, const char *name) {
 }
 
 /**
- * @brief 在松开时判定这次滑动属于哪种边缘手势
+ * @brief 在松开时判定这次滑动属于哪种手势
  *
  * @details
  * 传入参数：无（使用已记录的起点与终点）
- * 做哪些处理：按纵向/横向净位移与起点所在的边缘区域分类；
+ * 做哪些处理：按纵向/横向净位移分类：
+ *            - 起点在顶部 60 px 内、明显向下 ⇒ EVENT_UI_SWIPE_DOWN；
+ *            - 明显向右、纵向位移很小 ⇒ EVENT_UI_SWIPE_RIGHT（返回主界面）。
  *            命中则发布对应事件。安全弹窗活跃时直接丢弃。
  * 返回哪些值：无
+ * @note 原来"从底部上滑返回"的识别已删除，返回手势改为右滑。水平拖动
+ *       较多的界面（例如控制中心的滑条）必须自己消费 EVENT_UI_SWIPE_RIGHT，
+ *       否则松开滑条会被当成一次返回。
  */
 static void recognize_gesture(void) {
     if (s_prompt_active) {
@@ -135,6 +154,12 @@ static void recognize_gesture(void) {
     const int32_t dx = s_last_x - s_start_x;
     const int32_t dy = s_last_y - s_start_y;
     const int32_t adx = (dx < 0) ? -dx : dx;
+    const int32_t ady = (dy < 0) ? -dy : dy;
+
+    if (dx >= SWIPE_MIN_DX_PX && ady <= SWIPE_MAX_DY_PX) {
+        publish_gesture(EVENT_UI_SWIPE_RIGHT, "SWIPE_RIGHT");
+        return;
+    }
 
     if (adx >= SWIPE_MAX_DX_PX) {
         return;   /* 横向位移太大，不是纵向手势 */
@@ -142,10 +167,39 @@ static void recognize_gesture(void) {
 
     if (s_start_y <= SWIPE_TOP_ZONE_PX && dy > SWIPE_MIN_DY_PX) {
         publish_gesture(EVENT_UI_SWIPE_DOWN, "SWIPE_DOWN");
-    } else if (s_start_y >= (BOARD_LCD_HEIGHT - SWIPE_BOTTOM_ZONE_PX) &&
-               dy < -SWIPE_MIN_DY_PX) {
-        publish_gesture(EVENT_UI_SWIPE_UP, "SWIPE_UP");
     }
+}
+
+/**
+ * @brief 按住期间推进长按计时
+ *
+ * @details
+ * 传入参数：
+ *   - x / y: [in] 当前触点坐标
+ * 做哪些处理：距按下已满 LONG_PRESS_MS 且期间没有离开起点 LONG_PRESS_TOL_PX
+ *            时发布一次 EVENT_UI_TOUCH_LONG_PRESS，并置 s_long_fired。
+ *            发出之后本次按压的 TOUCH_UP 不再发布（见 ui_input_poll）。
+ * 返回哪些值：无
+ */
+static void poll_long_press(int32_t x, int32_t y) {
+    if (s_long_fired || s_prompt_active) {
+        return;
+    }
+
+    const int64_t elapsed_us = esp_timer_get_time() - s_down_us;
+    if (elapsed_us < (int64_t)LONG_PRESS_MS * 1000) {
+        return;
+    }
+
+    const int32_t dx = (x > s_start_x) ? (x - s_start_x) : (s_start_x - x);
+    const int32_t dy = (y > s_start_y) ? (y - s_start_y) : (s_start_y - y);
+    if (dx > LONG_PRESS_TOL_PX || dy > LONG_PRESS_TOL_PX) {
+        return;   /* 手指已经移开：这是拖动，不是长按 */
+    }
+
+    s_long_fired = true;
+    ESP_LOGI(TAG, "识别到长按（%d ms）", LONG_PRESS_MS);
+    publish_touch(EVENT_UI_TOUCH_LONG_PRESS, x, y);
 }
 
 void ui_input_poll(void) {
@@ -170,14 +224,25 @@ void ui_input_poll(void) {
             s_tracking = true;
             s_start_x = p.x;
             s_start_y = p.y;
+            s_down_us = esp_timer_get_time();
+            s_long_fired = false;
             publish_touch(EVENT_UI_TOUCH_DOWN, p.x, p.y);
         } else if (p.x != s_last_x || p.y != s_last_y) {
             publish_touch(EVENT_UI_TOUCH_MOVE, p.x, p.y);
         }
         s_last_x = p.x;
         s_last_y = p.y;
+        poll_long_press(p.x, p.y);
     } else if (s_tracking) {
         s_tracking = false;
+
+        if (s_long_fired) {
+            /* 长按已经处理过一次，松手不必再通知，也不识别手势：
+               长按期间手指基本没动，本来也不会命中任何滑动。 */
+            s_long_fired = false;
+            return;
+        }
+
         /* 抬起点用最近一次按下的坐标：控制器在松开那一帧通常已经不再报点。 */
         publish_touch(EVENT_UI_TOUCH_UP, s_last_x, s_last_y);
         recognize_gesture();

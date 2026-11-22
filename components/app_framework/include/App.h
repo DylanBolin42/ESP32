@@ -72,8 +72,9 @@ public:
      *               回调期间有效，需要留存内容时必须自己拷贝
      * 做哪些处理：按事件 ID 分类响应。当前会转发给前台 App 的事件有：
      *   - EVENT_UI_TOUCH_DOWN / MOVE / UP（载荷 ui_touch_payload_t，屏幕坐标）
+     *   - EVENT_UI_TOUCH_LONG_PRESS（按住满 2 秒，同一载荷；此前的 TOUCH_UP 不会再发）
      *   - EVENT_KEY_BOOT_DOWN / UP / LONG
-     *   - EVENT_UI_SWIPE_DOWN / SWIPE_UP
+     *   - EVENT_UI_SWIPE_DOWN / SWIPE_RIGHT
      * 返回哪些值：
      *   - true: 本 App 已处理该事件，AppManager 不再做默认处理
      *   - false: 未处理，交给 AppManager 的默认路由（见 AppManager.h）

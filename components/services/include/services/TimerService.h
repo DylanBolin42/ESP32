@@ -31,14 +31,25 @@
  *
  * ## 响铃与音频通路
  *
- * 响铃由服务内的独立任务用 `audio_hal_acquire("alarm", 16000)` + `audio_hal_write()`
- * 播放一段方波，约 3 秒后自动停止并归还通路。**降级路径**：`audio_hal_acquire()`
- * 失败（音乐播放器正以别的采样率占用 codec、HAL 初始化失败等）时只打日志、
- * 不发声，但 `EVENT_TIMER_ALARM_FIRED` 照常发布，界面照常报警。
+ * 闹钟触发后由服务内的独立任务播放：`ringtone` 非空时用 minimp3 把 MP3
+ * 解成 16 bit PCM，按文件头里的采样率申请音频通路；文件打不开、格式不对
+ * 或解码失败时回退到内置方波。方波路径与以前完全一致（约 3 秒）。
+ *
+ * `s_alarm_ringing` 的含义是**"闹钟已触发、等待用户关闭"**，而不是
+ * "此刻正在出声"：声音播放结束（或 codec 打开失败）后它仍为 true，
+ * 这样停在外面的响铃界面才有一个可以关闭的对象。只有
+ * `timer_service_alarm_dismiss()` 会清除它并发布
+ * `EVENT_TIMER_ALARM_DISMISSED`。同一时间只服务一个响铃请求。
+ *
+ * **降级路径**：`audio_hal_acquire()` 在约 1 秒内重试仍失败（音乐播放器
+ * 正以别的采样率占用 codec、HAL 初始化失败等）时只打日志、不发声，但
+ * `EVENT_TIMER_ALARM_FIRED` 照常发布，界面照常报警。
  *
  * @note 与音乐播放器共用同一个 ES8311 codec，因此两边都必须走
  *       `audio_hal_acquire()/release()` 租约：最后一个使用方归还时才真正
- *       关闭 codec，先结束的一方不会把另一方正在播的流关掉。
+ *       关闭 codec，先结束的一方不会把另一方正在播的流关掉。闹钟触发时
+ *       音乐服务会收到 `EVENT_TIMER_ALARM_FIRED` 并主动停止播放、归还租约；
+ *       闹钟关闭后音乐**不会**自动恢复。
  */
 
 #ifndef TIMER_SERVICE_H
@@ -48,6 +59,10 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+/* 铃声路径字段直接复用音乐服务的路径上限：闹钟只保存路径，播放时按该路径
+   打开 MP3。这里只取常量，不调用音乐服务的任何函数（服务之间仍然只通过
+   event_bus 通信）。 */
+#include "services/MusicService.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -72,11 +87,22 @@ typedef enum {
 
 /**
  * @brief 单个闹钟的配置
+ *
+ * @details
+ * `days_mask` 的编码固定为 bit0=周一、bit1=周二……bit6=周日；**0 表示每天**
+ * （不是"一天都不响"）。只想选"周日"时用 bit6（0x40）。触发器不接受
+ * bit7，写入时会被清掉。
+ *
+ * `ringtone` 为空串表示使用内置方波；非空时是一个可由 `fopen()` 打开的
+ * 完整路径（来自 SD 卡曲库）。路径在闹钟响时才解析，文件被删除或格式
+ * 不支持时会回退到方波。
  */
 typedef struct {
-    uint8_t hours;    /**< 小时，0–23 */
-    uint8_t minutes;  /**< 分钟，0–59 */
-    bool    enabled;  /**< 是否启用匹配 */
+    uint8_t hours;                   /**< 小时，0–23 */
+    uint8_t minutes;                 /**< 分钟，0–59 */
+    bool    enabled;                 /**< 是否启用匹配 */
+    uint8_t days_mask;               /**< bit0=周一 … bit6=周日；0=每天 */
+    char    ringtone[MUSIC_PATH_MAX];/**< 铃声路径；空串=默认方波 */
 } timer_alarm_t;
 
 /**
@@ -118,9 +144,13 @@ typedef struct {
  * 做哪些处理：
  *   1. 从 NVS（命名空间 "settings"，键 "alarms"）读取最多 4 个闹钟配置；
  *      键不存在或内容非法时使用默认值（07:00 / 08:00 / 12:00 / 18:00，
- *      全部停用）。读取失败只告警，服务仍以默认值工作；
- *   2. 生成响铃用的方波 PCM 缓冲区（静态缓冲，不动态分配）；
- *   3. 创建 200 ms 周期任务与响铃任务。
+ *      全部停用、每天、默认铃声）。**兼容旧格式**：旧版本（版本 1，14 字节，
+ *      没有重复规则与铃声字段）会按"每天 + 默认铃声"补齐，不会因为格式
+ *      升级清空用户已有的闹钟。读取失败只告警，服务仍以默认值工作；
+ *   2. 生成响铃用的方波 PCM 缓冲区，并为自定义铃声准备解码器与 PSRAM
+ *      缓冲（静态/一次性分配，响铃路径里不再动态分配）；
+ *   3. 创建 200 ms 周期任务与响铃任务（响铃任务栈 32 KB，minimp3 解码
+ *      需要的大栈）。
  * 返回哪些值：
  *   - ESP_OK: 周期任务已启动（响铃任务失败只告警，闹钟仍会发布事件）
  *   - ESP_FAIL: 周期任务创建失败
@@ -392,6 +422,8 @@ esp_err_t timer_service_alarm_get(uint8_t index, timer_alarm_t *out);
  *   - enabled: [in] 是否启用
  * 做哪些处理：先更新内存中的配置，再把全部闹钟写回 NVS。NVS 写入失败时
  *            内存配置已经生效，返回错误码供调用方提示"无法持久化"。
+ *            **重复规则与铃声保持不变**；要一起修改请用
+ *            timer_service_alarm_set_extended()。
  * 返回哪些值：
  *   - ESP_OK: 写入并持久化成功
  *   - ESP_ERR_INVALID_ARG: index / hours / minutes 越界
@@ -399,6 +431,34 @@ esp_err_t timer_service_alarm_get(uint8_t index, timer_alarm_t *out);
  *   - 其它: NVS 写入失败的错误码（内存配置仍然生效）
  */
 esp_err_t timer_service_alarm_set(uint8_t index, uint8_t hours, uint8_t minutes, bool enabled);
+
+/**
+ * @brief 写入一个闹钟的完整配置（时间、启停、重复规则、铃声）并持久化
+ *
+ * @details
+ * 传入参数：
+ *   - index: [in] 闹钟索引，0 – TIMER_SERVICE_ALARM_COUNT-1
+ *   - hours: [in] 小时 0–23
+ *   - minutes: [in] 分钟 0–59
+ *   - enabled: [in] 是否启用
+ *   - days_mask: [in] bit0=周一 … bit6=周日；**0 表示每天**，
+ *                  bit7 会被清掉
+ *   - ringtone_path: [in] 铃声的完整路径；NULL 或空串表示默认方波。
+ *                    长度必须小于 MUSIC_PATH_MAX，否则返回
+ *                    ESP_ERR_INVALID_ARG
+ * 做哪些处理：先更新内存中的配置，再把全部闹钟写回 NVS。内存更新与
+ *            持久化是分开的：NVS 写失败不影响内存里的配置立即生效。
+ * 返回哪些值：
+ *   - ESP_OK: 写入并持久化成功
+ *   - ESP_ERR_INVALID_ARG: index / hours / minutes 越界，或铃声路径过长
+ *   - ESP_ERR_INVALID_STATE: 服务尚未初始化
+ *   - 其它: NVS 写入失败的错误码（内存配置仍然生效）
+ * @note 旧函数 timer_service_alarm_set() 仍然可用；它保留当前重复规则与
+ *       铃声，不会把它们悄悄改回默认值。
+ */
+esp_err_t timer_service_alarm_set_extended(uint8_t index, uint8_t hours, uint8_t minutes,
+                                           bool enabled, uint8_t days_mask,
+                                           const char *ringtone_path);
 
 /**
  * @brief 切换一个闹钟的启用状态并持久化
@@ -439,28 +499,43 @@ esp_err_t timer_service_alarm_adjust(uint8_t index, int16_t delta_minutes);
  * @details
  * 传入参数：
  *   - index: [in] 要关闭的闹钟索引；传 0xFF 表示关闭当前响铃（不关心是谁）
- * 做哪些处理：停止响铃任务（它最多再写 200 ms 的 PCM 就会退出并关闭
- *            codec），发布 EVENT_TIMER_ALARM_DISMISSED。已触发的闹钟在
- *            当前这一分钟内不会再次触发。
+ * 做哪些处理：停止响铃任务（它最多再写完当前一帧 PCM 就会退出并关闭
+ *            codec），清除"待关闭"状态并发布 EVENT_TIMER_ALARM_DISMISSED。
+ *            已触发的闹钟在当前这一分钟内不会再次触发。
  * 返回哪些值：
  *   - ESP_OK: 已请求停止
  *   - ESP_ERR_INVALID_ARG: index 越界且不是 0xFF
- *   - ESP_ERR_INVALID_STATE: 服务尚未初始化，或当前没有闹钟在响
+ *   - ESP_ERR_INVALID_STATE: 服务尚未初始化，或当前没有待关闭的闹钟
+ * @note 响铃状态表示"闹钟已触发、等待用户关闭"，声音播完也不会自动清除；
+ *       因此用户隔一段时间再点 Dismiss 仍然有效。
  */
 esp_err_t timer_service_alarm_dismiss(uint8_t index);
 
 /**
- * @brief 查询是否有闹钟正在响
+ * @brief 查询是否有闹钟在等待关闭
  *
  * @details
  * 传入参数：无
- * 做哪些处理：读响铃标志。codec 打开失败时该标志会保持 false——界面据此
- *            仍然显示报警页，但用户听不到声音。
+ * 做哪些处理：读"待关闭"标志。它不会因为声音播放结束而自动清除——只有
+ *            timer_service_alarm_dismiss() 才会清除。
  * 返回哪些值：
- *   - true: 响铃中
- *   - false: 没有响铃
+ *   - true: 闹钟已触发，等待用户关闭
+ *   - false: 没有待关闭的闹钟
  */
 bool timer_service_alarm_is_ringing(void);
+
+/**
+ * @brief 取当前正在响/等待关闭的闹钟索引
+ *
+ * @details
+ * 传入参数：无
+ * 做哪些处理：在锁内取索引快照。
+ * 返回哪些值：
+ *   - 0 – TIMER_SERVICE_ALARM_COUNT-1: 当前闹钟索引
+ *   - 0xFF: 没有待关闭的闹钟
+ * @note 响铃界面（RingApp）在 init() 里用它取得要显示的时间与铃声。
+ */
+uint8_t timer_service_alarm_ringing_index(void);
 
 #ifdef __cplusplus
 }

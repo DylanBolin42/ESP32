@@ -22,11 +22,13 @@
 #include "services/TimerService.h"
 
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nvs.h"
@@ -35,6 +37,7 @@
 #include "event_bus.h"
 #include "hal_layer/audio_hal.h"
 #include "hal_layer/rtc_hal.h"
+#include "minimp3_adapter.h"
 
 static const char *TAG = "TIMER_SERVICE";
 
@@ -43,7 +46,10 @@ static const char *TAG = "TIMER_SERVICE";
 #define TICK_TICKS_PER_SECOND   (1000u / TICK_PERIOD_MS)   /**< 每几拍读一次 RTC */
 #define TICK_TASK_STACK         4096u
 #define TICK_TASK_PRIORITY      3
-#define RING_TASK_STACK         4096u
+/* 响铃任务栈需要 32 KB：minimp3 的 mp3dec_decode_frame() 在栈上放了一个
+   mp3dec_scratch_t（约 16 KB），4 KB 栈会直接溢出。与 music_service.c 的
+   播放任务同因同解。 */
+#define RING_TASK_STACK         (32 * 1024)
 #define RING_TASK_PRIORITY      2
 
 /* ---- 事件发送者标识 ---- */
@@ -57,30 +63,70 @@ static const char *TAG = "TIMER_SERVICE";
 /* ---- 响铃参数 ---- */
 /** 音频通路租约的持有者标识（与音乐播放器共用 codec，见 audio_hal.h）。 */
 #define TIMER_AUDIO_OWNER           "alarm"
-#define RING_SAMPLE_RATE        16000u                     /**< 16 kHz 单声道 16 bit */
+#define RING_SAMPLE_RATE        16000u                     /**< 方波采样率 */
 #define RING_TONE_HZ            880u                       /**< A5，容易听见 */
 #define RING_BURST_MS           200u
 #define RING_BURST_SAMPLES      ((RING_SAMPLE_RATE * RING_BURST_MS) / 1000u)
 #define RING_BURST_COUNT        15u                        /**< 约 3 秒 */
 #define RING_AMPLITUDE          6000                       /**< 留出余量，避免削顶 */
 
+/* ---- 自定义铃声 ---- */
+/** 播放读缓冲；必须明显大于单帧上限，否则跨缓冲边界的帧会被当成垃圾。 */
+#define RING_READ_BUF_BYTES     (8 * 1024)
+/** 声道混合后的单声道 PCM 缓冲：一帧最多 1152 个采样点。 */
+#define RING_MONO_SAMPLES       1152
+/** 音频通路忙时短暂重试：10 次 × 100 ms。 */
+#define RING_ACQUIRE_RETRIES    10
+#define RING_ACQUIRE_RETRY_MS   100u
+
 /* ---- 持久化 ---- */
 #define ALARM_NVS_NAMESPACE     "settings"
 #define ALARM_NVS_KEY           "alarms"
 #define ALARM_BLOB_MAGIC        0xA5u
-#define ALARM_BLOB_VERSION      1u
+#define ALARM_BLOB_VERSION      2u   /**< 当前格式：带 days_mask 与 ringtone */
+#define ALARM_BLOB_VERSION_V1   1u   /**< 旧格式：仅 hours/minutes/enabled */
 
 /**
- * @brief 闹钟持久化布局
+ * @brief 闹钟持久化的旧格式（版本 1，14 字节）
  *
- * @details 全部成员都是 uint8_t，结构体没有填充字节，可以直接作为 blob 读写。
+ * @details 没有 magic 之外的填充字节。读取到 14 字节 blob 时按"每天 + 默认
+ *          铃声"补齐，见 alarm_load_from_nvs()。
  */
 typedef struct {
     uint8_t magic;                              /**< ALARM_BLOB_MAGIC */
-    uint8_t version;                            /**< ALARM_BLOB_VERSION */
+    uint8_t version;                            /**< ALARM_BLOB_VERSION_V1 */
     uint8_t hours[TIMER_SERVICE_ALARM_COUNT];   /**< 各闹钟小时 */
     uint8_t minutes[TIMER_SERVICE_ALARM_COUNT]; /**< 各闹钟分钟 */
     uint8_t enabled[TIMER_SERVICE_ALARM_COUNT]; /**< 各闹钟启用标志，0/1 */
+} alarm_blob_v1_t;
+
+/**
+ * @brief 闹钟持久化的当前格式（版本 2）
+ *
+ * @details
+ * 布局（无填充字节，可以直接作为 blob 读写）：
+ *
+ * | 偏移 | 大小 | 字段 |
+ * | ---: | ---: | :--- |
+ * | 0 | 1 | magic = 0xA5 |
+ * | 1 | 1 | version = 2 |
+ * | 2 | 4 | hours[4] |
+ * | 6 | 4 | minutes[4] |
+ * | 10 | 4 | enabled[4]（0/1） |
+ * | 14 | 4 | days_mask[4]（bit0=周一…bit6=周日，0=每天） |
+ * | 18 | 4×MUSIC_PATH_MAX | ringtone[4][MUSIC_PATH_MAX]（空串=方波） |
+ *
+ * 总大小 18 + 4×256 = 1042 字节。版本 1 的 blob 只有 14 字节，读取时按
+ * 长度区分；升级固件不会清空用户已有闹钟。
+ */
+typedef struct {
+    uint8_t magic;                                 /**< ALARM_BLOB_MAGIC */
+    uint8_t version;                               /**< ALARM_BLOB_VERSION */
+    uint8_t hours[TIMER_SERVICE_ALARM_COUNT];      /**< 各闹钟小时 */
+    uint8_t minutes[TIMER_SERVICE_ALARM_COUNT];    /**< 各闹钟分钟 */
+    uint8_t enabled[TIMER_SERVICE_ALARM_COUNT];    /**< 各闹钟启用标志，0/1 */
+    uint8_t days_mask[TIMER_SERVICE_ALARM_COUNT];  /**< 重复规则位掩码 */
+    char    ringtone[TIMER_SERVICE_ALARM_COUNT][MUSIC_PATH_MAX]; /**< 铃声路径 */
 } alarm_blob_t;
 
 /* ========================================================================= */
@@ -122,6 +168,12 @@ static TaskHandle_t      s_ring_task;
 static volatile bool     s_ring_stop = true;   /**< true 表示要求当前响铃尽快退出 */
 static volatile uint32_t s_ring_generation;    /**< 每次请求响铃自增，用于区分新旧请求 */
 static int16_t           s_tone_buf[RING_BURST_SAMPLES]; /**< 静态 PCM，运行期不再分配 */
+
+/* ---- 自定义铃声（初始化时一次性分配，响铃路径里不再 malloc） ---- */
+static minimp3_adapter_t *s_ring_decoder;      /**< NULL 表示自定义铃声不可用 */
+static uint8_t           *s_ring_read_buf;     /**< PSRAM 读缓冲 */
+static int16_t           *s_ring_pcm_stereo;   /**< PSRAM 交错 PCM */
+static int16_t           *s_ring_pcm_mono;     /**< PSRAM 单声道 PCM */
 
 /* ---- RTC 故障日志的边沿检测（避免每秒刷一条） ---- */
 static bool s_rtc_error_logged;
@@ -595,7 +647,9 @@ uint32_t timer_service_stopwatch_get_laps(uint32_t *out_ms, uint32_t max_count) 
  *
  * @details
  * 传入参数：无
- * 做哪些处理：默认 07:00 / 08:00 / 12:00 / 18:00，全部停用。调用方负责加锁。
+ * 做哪些处理：默认 07:00 / 08:00 / 12:00 / 18:00，全部停用；重复规则
+ *            为"每天"（days_mask = 0），铃声为内置方波（空串）。调用方
+ *            负责加锁。
  * 返回哪些值：无
  */
 static void alarm_set_defaults_locked(void) {
@@ -605,6 +659,8 @@ static void alarm_set_defaults_locked(void) {
         s_alarms[i].hours = default_hours[i];
         s_alarms[i].minutes = default_minutes[i];
         s_alarms[i].enabled = false;
+        s_alarms[i].days_mask = 0;
+        s_alarms[i].ringtone[0] = '\0';
         /* 0 是合法的分钟键（例如 2000-01-01 00:00），用 0xFFFFFFFF 作为
            "还没触发过"的哨兵，避免那条边界上被误判成刚触发过。 */
         s_alarm_last_minute[i] = 0xFFFFFFFFu;
@@ -612,15 +668,19 @@ static void alarm_set_defaults_locked(void) {
 }
 
 /**
- * @brief 从 NVS 读取闹钟配置
+ * @brief 从 NVS 读取闹钟配置（兼容版本 1 旧格式）
  *
  * @details
  * 传入参数：无
  * 做哪些处理：
  *   1. nvs_flash_init()；需要重建分区时只告警，绝不擦除；
- *   2. 打开命名空间 "settings" 读取 "alarms" blob；
- *   3. magic/version/长度或字段范围不符时保留默认值并告警。
+ *   2. 打开命名空间 "settings"，先查询 "alarms" blob 的长度；
+ *   3. 长度 15（版本 1）→ 读取旧字段，重复规则补"每天"、铃声补空串；
+ *      长度 1042（版本 2）→ 读取完整字段；其它长度/版本保留默认值；
+ *   4. 逐字段校验，越界的条目保留默认值。
  * 返回哪些值：无
+ * @note 升级固件时**绝不能**因为格式变化就把用户已有闹钟清空：旧数据里
+ *       没有的信息用安全默认值补齐，而不是整体丢弃。
  */
 static void alarm_load_from_nvs(void) {
     portENTER_CRITICAL(&s_lock);
@@ -648,23 +708,80 @@ static void alarm_load_from_nvs(void) {
         return;
     }
 
-    alarm_blob_t blob;
-    size_t length = sizeof(blob);
-    err = nvs_get_blob(handle, ALARM_NVS_KEY, &blob, &length);
-    nvs_close(handle);
-
+    /* 先查长度：版本 1 与版本 2 的 blob 大小不同，不能读进同一个结构体。 */
+    size_t length = 0;
+    err = nvs_get_blob(handle, ALARM_NVS_KEY, NULL, &length);
     if (err == ESP_ERR_NVS_NOT_FOUND) {
+        nvs_close(handle);
         return;
     }
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "读取闹钟配置失败: %s", esp_err_to_name(err));
+        nvs_close(handle);
+        ESP_LOGW(TAG, "查询闹钟配置长度失败: %s", esp_err_to_name(err));
         return;
     }
-    if (length != sizeof(blob) || blob.magic != ALARM_BLOB_MAGIC ||
-        blob.version != ALARM_BLOB_VERSION) {
-        ESP_LOGW(TAG, "闹钟配置格式不匹配（长度 %u，magic 0x%02X，版本 %u），使用默认值",
-                 (unsigned)length, (unsigned)blob.magic, (unsigned)blob.version);
+
+    /* ---- 版本 1：旧格式，补齐重复规则与铃声 ---- */
+    if (length == sizeof(alarm_blob_v1_t)) {
+        alarm_blob_v1_t old;
+        size_t want = sizeof(old);
+        err = nvs_get_blob(handle, ALARM_NVS_KEY, &old, &want);
+        nvs_close(handle);
+
+        if (err != ESP_OK || want != sizeof(old) ||
+            old.magic != ALARM_BLOB_MAGIC || old.version != ALARM_BLOB_VERSION_V1) {
+            ESP_LOGW(TAG, "旧版闹钟配置内容不匹配，使用默认值");
+            return;
+        }
+
+        bool has_invalid_field = false;
+        portENTER_CRITICAL(&s_lock);
+        for (uint8_t i = 0; i < TIMER_SERVICE_ALARM_COUNT; i++) {
+            if (old.hours[i] > 23 || old.minutes[i] > 59) {
+                has_invalid_field = true;
+                continue;
+            }
+            s_alarms[i].hours    = old.hours[i];
+            s_alarms[i].minutes  = old.minutes[i];
+            s_alarms[i].enabled  = (old.enabled[i] != 0);
+            s_alarms[i].days_mask = 0;   /* 旧数据没有这个概念：按每天解释 */
+            s_alarms[i].ringtone[0] = '\0';  /* 旧数据没有铃声：默认方波 */
+        }
+        portEXIT_CRITICAL(&s_lock);
+
+        ESP_LOGI(TAG, "闹钟配置从版本 1 升级：重复规则按每天、铃声按默认补齐");
+        if (has_invalid_field) {
+            ESP_LOGW(TAG, "旧版闹钟配置含越界字段，越界的条目保留默认值");
+        }
         return;
+    }
+
+    if (length != sizeof(alarm_blob_t)) {
+        nvs_close(handle);
+        ESP_LOGW(TAG, "闹钟配置长度未知（%u 字节），使用默认值", (unsigned)length);
+        return;
+    }
+
+    /* ---- 版本 2：当前格式 ---- */
+    alarm_blob_t blob;
+    size_t want = sizeof(blob);
+    err = nvs_get_blob(handle, ALARM_NVS_KEY, &blob, &want);
+    nvs_close(handle);
+
+    if (err != ESP_OK || want != sizeof(blob) || blob.magic != ALARM_BLOB_MAGIC) {
+        ESP_LOGW(TAG, "读取闹钟配置失败或内容不匹配，使用默认值");
+        return;
+    }
+    if (blob.version != ALARM_BLOB_VERSION) {
+        /* 未知版本：不猜测字段含义，保留默认值而不是读出一组乱码时间。 */
+        ESP_LOGW(TAG, "闹钟配置版本未知（%u），使用默认值", (unsigned)blob.version);
+        return;
+    }
+
+    /* 铃声字段可能来自被截断/损坏的 blob：强制最后 1 字节为 NUL，
+       保证 strcmp/fopen 不会越过字段边界。 */
+    for (uint8_t i = 0; i < TIMER_SERVICE_ALARM_COUNT; i++) {
+        blob.ringtone[i][MUSIC_PATH_MAX - 1] = '\0';
     }
 
     bool has_invalid_field = false;
@@ -674,9 +791,11 @@ static void alarm_load_from_nvs(void) {
             has_invalid_field = true;
             continue;
         }
-        s_alarms[i].hours = blob.hours[i];
-        s_alarms[i].minutes = blob.minutes[i];
-        s_alarms[i].enabled = (blob.enabled[i] != 0);
+        s_alarms[i].hours    = blob.hours[i];
+        s_alarms[i].minutes  = blob.minutes[i];
+        s_alarms[i].enabled  = (blob.enabled[i] != 0);
+        s_alarms[i].days_mask = (uint8_t)(blob.days_mask[i] & 0x7Fu);
+        memcpy(s_alarms[i].ringtone, blob.ringtone[i], MUSIC_PATH_MAX);
     }
     portEXIT_CRITICAL(&s_lock);
 
@@ -698,6 +817,7 @@ static void alarm_load_from_nvs(void) {
  */
 static esp_err_t alarm_persist(void) {
     alarm_blob_t blob;
+    memset(&blob, 0, sizeof(blob));   /* 未使用的高位/填充保持确定的 0 */
     blob.magic = ALARM_BLOB_MAGIC;
     blob.version = ALARM_BLOB_VERSION;
 
@@ -706,8 +826,16 @@ static esp_err_t alarm_persist(void) {
         blob.hours[i] = s_alarms[i].hours;
         blob.minutes[i] = s_alarms[i].minutes;
         blob.enabled[i] = s_alarms[i].enabled ? 1u : 0u;
+        blob.days_mask[i] = (uint8_t)(s_alarms[i].days_mask & 0x7Fu);
+        memcpy(blob.ringtone[i], s_alarms[i].ringtone, MUSIC_PATH_MAX);
     }
     portEXIT_CRITICAL(&s_lock);
+
+    /* 内存里的路径在写入前已经保证 NUL 结尾；这里再兜一次底，避免任何一个
+       损坏的字段让 blob 里出现无终止的字符串。 */
+    for (uint8_t i = 0; i < TIMER_SERVICE_ALARM_COUNT; i++) {
+        blob.ringtone[i][MUSIC_PATH_MAX - 1] = '\0';
+    }
 
     nvs_handle_t handle;
     esp_err_t err = nvs_open(ALARM_NVS_NAMESPACE, NVS_READWRITE, &handle);
@@ -749,10 +877,45 @@ esp_err_t timer_service_alarm_set(uint8_t index, uint8_t hours, uint8_t minutes,
     }
     if (!s_initialized) return ESP_ERR_INVALID_STATE;
 
+    /* 老接口只负责时间与启停：先取出当前的重复规则与铃声原样传下去，
+       避免调用方为了改一个时间被悄悄重置成"每天 + 默认铃声"。 */
+    uint8_t days_mask;
+    char ringtone[MUSIC_PATH_MAX];
+    portENTER_CRITICAL(&s_lock);
+    days_mask = s_alarms[index].days_mask;
+    memcpy(ringtone, s_alarms[index].ringtone, MUSIC_PATH_MAX);
+    portEXIT_CRITICAL(&s_lock);
+    ringtone[MUSIC_PATH_MAX - 1] = '\0';
+
+    return timer_service_alarm_set_extended(index, hours, minutes, enabled,
+                                            days_mask, ringtone);
+}
+
+esp_err_t timer_service_alarm_set_extended(uint8_t index, uint8_t hours, uint8_t minutes,
+                                           bool enabled, uint8_t days_mask,
+                                           const char *ringtone_path) {
+    if (index >= TIMER_SERVICE_ALARM_COUNT || hours > 23 || minutes > 59) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_initialized) return ESP_ERR_INVALID_STATE;
+
+    /* 路径必须能完整放进固定字段。超长路径直接拒绝，而不是截断成一个
+       看起来合法、实际指向别的文件的路径。 */
+    if (ringtone_path != NULL && strnlen(ringtone_path, MUSIC_PATH_MAX) >= MUSIC_PATH_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
     portENTER_CRITICAL(&s_lock);
     s_alarms[index].hours = hours;
     s_alarms[index].minutes = minutes;
     s_alarms[index].enabled = enabled;
+    s_alarms[index].days_mask = (uint8_t)(days_mask & 0x7Fu);
+    if (ringtone_path == NULL || ringtone_path[0] == '\0') {
+        s_alarms[index].ringtone[0] = '\0';
+    } else {
+        size_t length = strlen(ringtone_path);
+        memcpy(s_alarms[index].ringtone, ringtone_path, length + 1u);
+    }
     portEXIT_CRITICAL(&s_lock);
 
     publish_state_change(TIMER_CHANGE_ALARM, enabled ? 1u : 0u, index);
@@ -828,6 +991,13 @@ bool timer_service_alarm_is_ringing(void) {
     return ringing;
 }
 
+uint8_t timer_service_alarm_ringing_index(void) {
+    portENTER_CRITICAL(&s_lock);
+    uint8_t index = s_alarm_ringing ? s_alarm_ringing_index : 0xFFu;
+    portEXIT_CRITICAL(&s_lock);
+    return index;
+}
+
 /**
  * @brief 请求响铃任务开始播放
  *
@@ -852,17 +1022,301 @@ static void alarm_request_ring(uint8_t index) {
 }
 
 /**
- * @brief 响铃任务：等通知、开 codec、播一段方波、关 codec
+ * @brief 判断当前响铃请求是否已被关闭或被新请求取代
+ *
+ * @details
+ * 传入参数：
+ *   - generation: [in] 本任务开始处理时的响铃代号
+ * 做哪些处理：在锁内同时检查停止标志与代号。
+ * 返回哪些值：
+ *   - true: 应尽快退出
+ *   - false: 继续播放
+ */
+static bool ring_request_cancelled(uint32_t generation) {
+    portENTER_CRITICAL(&s_lock);
+    bool cancelled = s_ring_stop || (s_ring_generation != generation);
+    portEXIT_CRITICAL(&s_lock);
+    return cancelled;
+}
+
+/**
+ * @brief 带短暂重试地申请音频通路
+ *
+ * @details
+ * 传入参数：
+ *   - sample_rate: [in] 采样率（Hz）
+ *   - generation: [in] 响铃代号，用于在重试期间响应 Dismiss
+ * 做哪些处理：最多尝试 RING_ACQUIRE_RETRIES 次、每次间隔
+ *            RING_ACQUIRE_RETRY_MS；等待期间若请求被取消立即返回。
+ *            重试是为了给音乐播放器一点时间收到 EVENT_TIMER_ALARM_FIRED
+ *            并归还租约，而不是一看到"忙"就直接放弃发声。
+ * 返回哪些值：
+ *   - ESP_OK: 已持有通路
+ *   - ESP_ERR_INVALID_STATE: 请求在等待期间被取消
+ *   - 其它: 最后一次 audio_hal_acquire() 的错误码
+ */
+static esp_err_t ring_acquire_with_retry(uint32_t sample_rate, uint32_t generation) {
+    esp_err_t err = ESP_FAIL;
+
+    for (int attempt = 0; attempt < RING_ACQUIRE_RETRIES; attempt++) {
+        if (ring_request_cancelled(generation)) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        err = audio_hal_acquire(TIMER_AUDIO_OWNER, sample_rate);
+        if (err == ESP_OK) {
+            return ESP_OK;
+        }
+        vTaskDelay(pdMS_TO_TICKS(RING_ACQUIRE_RETRY_MS));
+    }
+    return err;
+}
+
+/**
+ * @brief 归还响铃租约，失败只告警
+ *
+ * @details
+ * 传入参数：无
+ * 做哪些处理：调用 audio_hal_release(TIMER_AUDIO_OWNER)。只归还自己的
+ *            租约：音乐播放器仍持有通路时 codec 不会被关掉。
+ * 返回哪些值：无
+ */
+static void ring_release(void) {
+    esp_err_t err = audio_hal_release(TIMER_AUDIO_OWNER);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "响铃结束后归还音频通路失败: %s", esp_err_to_name(err));
+    }
+}
+
+/**
+ * @brief 播放内置方波（默认铃声/回退路径）
+ *
+ * @details
+ * 传入参数：
+ *   - generation: [in] 响铃代号
+ * 做哪些处理：按 16 kHz 申请通路，分 15 次写入静态方波缓冲（约 3 秒），
+ *            每次写入前检查是否被取消；结束后归还租约。申请失败时只告警：
+ *            界面照常报警，只是没有声音。
+ * 返回哪些值：无
+ */
+static void ring_play_tone(uint32_t generation) {
+    esp_err_t err = ring_acquire_with_retry(RING_SAMPLE_RATE, generation);
+    if (err == ESP_ERR_INVALID_STATE) {
+        return;   /* 用户已经关闭，不必再补声音 */
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "音频 codec 打开失败(%s)，本次闹钟只报警不发声",
+                 esp_err_to_name(err));
+        return;
+    }
+
+    for (uint32_t burst = 0; burst < RING_BURST_COUNT; burst++) {
+        if (ring_request_cancelled(generation)) {
+            break;
+        }
+        err = audio_hal_write(s_tone_buf, sizeof(s_tone_buf), NULL);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "响铃写入失败: %s", esp_err_to_name(err));
+            break;
+        }
+    }
+
+    ring_release();
+}
+
+/**
+ * @brief 跳过 MP3 文件开头的 ID3v2 标签
+ *
+ * @details
+ * 传入参数：
+ *   - f: [in] 已打开的文件
+ * 做哪些处理：读 10 字节头；是 ID3 就按同步安全整数解析标签长度并定位到
+ *            音频数据起点（v2.4 还要算上可选 footer）；否则回到文件开头。
+ * 返回哪些值：音频数据起点（字节偏移），失败时返回 0（已 rewind）
+ */
+static long ring_skip_id3v2(FILE *f) {
+    uint8_t hdr[10];
+    if (fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr)) {
+        rewind(f);
+        return 0;
+    }
+    if (memcmp(hdr, "ID3", 3) != 0) {
+        rewind(f);
+        return 0;
+    }
+
+    uint32_t tag_size = ((uint32_t)(hdr[6] & 0x7Fu) << 21) |
+                        ((uint32_t)(hdr[7] & 0x7Fu) << 14) |
+                        ((uint32_t)(hdr[8] & 0x7Fu) << 7) |
+                        (uint32_t)(hdr[9] & 0x7Fu);
+    long start = 10L + (long)tag_size;
+    if (hdr[3] == 4 && (hdr[5] & 0x10u) != 0) {
+        start += 10;   /* ID3v2.4 footer */
+    }
+    if (fseek(f, start, SEEK_SET) != 0) {
+        rewind(f);
+        return 0;
+    }
+    return start;
+}
+
+/**
+ * @brief 用 minimp3 播放一个自定义 MP3 铃声
+ *
+ * @details
+ * 传入参数：
+ *   - path: [in] MP3 完整路径
+ *   - generation: [in] 响铃代号
+ * 做哪些处理：
+ *   1. 打开文件、跳过 ID3v2、复位解码器；
+ *   2. 逐帧解码，按**文件头里的采样率**申请音频通路（10 次 × 100 ms 重试）；
+ *   3. 双声道混成单声道后写入 I2S；
+ *   4. 任何路径都归还租约；读缓冲与 PCM 缓冲在初始化时分配，这里不 malloc。
+ * 返回哪些值：
+ *   - ESP_OK: 正常播到文件末尾
+ *   - ESP_ERR_INVALID_STATE: 用户在播放途中关闭了闹钟（不要回退方波）
+ *   - ESP_ERR_NOT_FOUND: 文件打不开
+ *   - 其它: 解码/音频写入失败的错误码（调用方回退到方波）
+ */
+static esp_err_t ring_play_file(const char *path, uint32_t generation) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    (void)ring_skip_id3v2(f);
+    minimp3_adapter_reset(s_ring_decoder);
+
+    size_t buf_len = 0;
+    size_t buf_pos = 0;
+    bool eof = false;
+    bool played_any = false;
+    uint32_t opened_rate = 0;
+    esp_err_t result = ESP_OK;
+
+    for (;;) {
+        if (ring_request_cancelled(generation)) {
+            result = ESP_ERR_INVALID_STATE;
+            break;
+        }
+
+        /* ---- 补数据：把未消费的尾巴移到缓冲头 ---- */
+        if (!eof) {
+            if (buf_pos > 0) {
+                memmove(s_ring_read_buf, s_ring_read_buf + buf_pos, buf_len - buf_pos);
+                buf_len -= buf_pos;
+                buf_pos = 0;
+            }
+            if (buf_len < RING_READ_BUF_BYTES) {
+                size_t space = RING_READ_BUF_BYTES - buf_len;
+                size_t got = fread(s_ring_read_buf + buf_len, 1, space, f);
+                if (got < space) {
+                    if (ferror(f)) {
+                        result = ESP_FAIL;
+                        break;
+                    }
+                    eof = true;
+                }
+                buf_len += got;
+            }
+        }
+
+        if (buf_pos >= buf_len) {
+            break;   /* 正常播完 */
+        }
+
+        minimp3_decode_result_t decoded;
+        esp_err_t derr = minimp3_adapter_decode(s_ring_decoder,
+                                                s_ring_read_buf + buf_pos,
+                                                buf_len - buf_pos,
+                                                s_ring_pcm_stereo,
+                                                MINIMP3_ADAPTER_MAX_SAMPLES,
+                                                &decoded);
+        if (derr != ESP_OK) {
+            result = derr;
+            break;
+        }
+
+        if (decoded.consumed == 0) {
+            if (eof) {
+                break;
+            }
+            /* 缓冲里找不到完整帧：按垃圾字节处理，逐字节重新同步。 */
+            buf_pos++;
+            continue;
+        }
+        buf_pos += (size_t)decoded.consumed;
+
+        if (decoded.samples <= 0) {
+            continue;
+        }
+        if (decoded.channels <= 0 || decoded.channels > 2 || decoded.sample_rate <= 0) {
+            continue;
+        }
+
+        if (opened_rate == 0) {
+            esp_err_t aerr = ring_acquire_with_retry((uint32_t)decoded.sample_rate,
+                                                     generation);
+            if (aerr != ESP_OK) {
+                result = aerr;
+                break;
+            }
+            opened_rate = (uint32_t)decoded.sample_rate;
+            ESP_LOGI(TAG, "自定义铃声按 %lu Hz 打开音频通路",
+                     (unsigned long)opened_rate);
+        }
+        /* 同一 MP3 流的采样率应当恒定；万一变化，不重开 codec，继续按已打开
+           的采样率输出，最多音高略有偏差，但不会打断报警。 */
+
+        int samples = decoded.samples;
+        int channels = decoded.channels;
+        if (channels == 2) {
+            for (int i = 0; i < samples; i++) {
+                int32_t left = s_ring_pcm_stereo[2 * i];
+                int32_t right = s_ring_pcm_stereo[2 * i + 1];
+                s_ring_pcm_mono[i] = (int16_t)((left + right) / 2);
+            }
+        } else {
+            memcpy(s_ring_pcm_mono, s_ring_pcm_stereo, (size_t)samples * sizeof(int16_t));
+        }
+
+        size_t bytes = (size_t)samples * sizeof(int16_t);
+        size_t written = 0;
+        esp_err_t werr = audio_hal_write(s_ring_pcm_mono, bytes, &written);
+        if (werr != ESP_OK || written != bytes) {
+            result = (werr != ESP_OK) ? werr : ESP_FAIL;
+            break;
+        }
+        played_any = true;
+    }
+
+    if (fclose(f) != 0) {
+        ESP_LOGW(TAG, "关闭铃声文件失败: %s", path);
+    }
+    if (opened_rate != 0) {
+        ring_release();
+    }
+    /* 整个文件一帧都没解出来 = 不是可播放的 MP3（或内容损坏）：让调用方
+       回退到方波，而不是静默地"播完了"。 */
+    if (result == ESP_OK && !played_any) {
+        result = ESP_ERR_NOT_SUPPORTED;
+    }
+    return result;
+}
+
+/**
+ * @brief 响铃任务：等通知、播放自定义 MP3 或方波
  *
  * @details
  * 传入参数：
  *   - arg: [in] 未使用
  * 做哪些处理：
  *   1. 等待任务通知；
- *   2. audio_hal_acquire() 失败时只告警并清掉响铃状态（界面照常报警）；
- *   3. 分若干次写入静态方波缓冲，每次约 200 ms；
+ *   2. 在锁内快照当前闹钟的铃声路径；
+ *   3. 路径非空且解码器/缓冲可用时播放 MP3；文件打不开、解码失败或
+ *      通路申请失败时回退到方波，并写清回退原因；
  *   4. 收到停止请求或响铃代号变化时提前退出；
- *   5. 无论成功与否都尝试 audio_hal_release()，并把状态清干净。
+ *   5. **不清除 s_alarm_ringing**：闹钟保持"等待用户关闭"状态，声音播完
+ *      后 Dismiss 仍然有效。
  * 返回哪些值：无（任务不返回）
  */
 static void timer_ring_task(void *arg) {
@@ -871,46 +1325,66 @@ static void timer_ring_task(void *arg) {
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
+        uint32_t generation;
+        char ringtone[MUSIC_PATH_MAX];
         portENTER_CRITICAL(&s_lock);
-        uint32_t generation = s_ring_generation;
-        portEXIT_CRITICAL(&s_lock);
-
-        /* 租约：音乐播放器可能正持有 codec（采样率通常与响铃不同），
-           此时 acquire 返回忙，走"只报警不发声"的降级路径。 */
-        esp_err_t err = audio_hal_acquire(TIMER_AUDIO_OWNER, RING_SAMPLE_RATE);
-        if (err != ESP_OK) {
-            /* 降级路径：codec 被占用或 HAL 不可用时只报警不发声。 */
-            ESP_LOGW(TAG, "音频 codec 打开失败(%s)，本次闹钟只报警不发声",
-                     esp_err_to_name(err));
+        generation = s_ring_generation;
+        if (s_alarm_ringing_index < TIMER_SERVICE_ALARM_COUNT) {
+            memcpy(ringtone, s_alarms[s_alarm_ringing_index].ringtone, MUSIC_PATH_MAX);
         } else {
-            for (uint32_t burst = 0; burst < RING_BURST_COUNT; burst++) {
-                portENTER_CRITICAL(&s_lock);
-                bool stop = s_ring_stop || (s_ring_generation != generation);
-                portEXIT_CRITICAL(&s_lock);
-                if (stop) break;
+            ringtone[0] = '\0';
+        }
+        portEXIT_CRITICAL(&s_lock);
+        ringtone[MUSIC_PATH_MAX - 1] = '\0';
 
-                err = audio_hal_write(s_tone_buf, sizeof(s_tone_buf), NULL);
-                if (err != ESP_OK) {
-                    ESP_LOGW(TAG, "响铃写入失败: %s", esp_err_to_name(err));
-                    break;
+        bool custom_handled = false;
+
+        if (ringtone[0] != '\0') {
+            if (s_ring_decoder == NULL || s_ring_read_buf == NULL ||
+                s_ring_pcm_stereo == NULL || s_ring_pcm_mono == NULL) {
+                ESP_LOGW(TAG, "自定义铃声不可用（解码器/缓冲未初始化），回退到方波");
+            } else {
+                esp_err_t err = ring_play_file(ringtone, generation);
+                if (err == ESP_OK) {
+                    custom_handled = true;
+                } else if (err == ESP_ERR_INVALID_STATE) {
+                    custom_handled = true;   /* 用户已关闭，不要再补方波 */
+                } else {
+                    ESP_LOGW(TAG, "自定义铃声播放失败(%s)，回退到方波: %s",
+                             esp_err_to_name(err), ringtone);
                 }
             }
-
-            /* 只归还自己的租约：音乐播放器还持有通路时 codec 不会被关掉。 */
-            esp_err_t close_err = audio_hal_release(TIMER_AUDIO_OWNER);
-            if (close_err != ESP_OK) {
-                ESP_LOGW(TAG, "响铃结束后归还音频通路失败: %s", esp_err_to_name(close_err));
-            }
         }
 
-        portENTER_CRITICAL(&s_lock);
-        if (s_ring_generation == generation) {
-            s_alarm_ringing = false;
-            s_alarm_ringing_index = 0xFF;
-            s_ring_stop = true;
+        if (!custom_handled && !ring_request_cancelled(generation)) {
+            ring_play_tone(generation);
         }
-        portEXIT_CRITICAL(&s_lock);
     }
+}
+
+/**
+ * @brief 由年月日推算星期（0=周一 … 6=周日）
+ *
+ * @details
+ * 传入参数：
+ *   - year: [in] 公历年份（HAL 已保证 2000–2099）
+ *   - month: [in] 月 1–12
+ *   - day: [in] 日 1–31
+ * 做哪些处理：
+ *   1. 用 Sakamoto 算法算出 0=周日 … 6=周六（与 PCF85063 的 dotw 编码一致）；
+ *   2. 旋转成 0=周一 … 6=周日，与 days_mask 的 bit 编号对齐。
+ *   星期完全由日期决定，**不读 RTC 的星期寄存器**（rtc_time_t 里也没有这个
+ *   字段）：多一个寄存器就多一个可能不一致的真相源。
+ * 返回哪些值：0=周一 … 6=周日
+ */
+static uint8_t weekday_monday0(uint16_t year, uint8_t month, uint8_t day) {
+    static const uint8_t offsets[12] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    uint16_t y = (month < 3) ? (uint16_t)(year - 1u) : year;
+    uint32_t sunday0 = (uint32_t)y + (uint32_t)(y / 4u) - (uint32_t)(y / 100u) +
+                       (uint32_t)(y / 400u) + (uint32_t)offsets[month - 1u] +
+                       (uint32_t)day;
+    sunday0 %= 7u;
+    return (uint8_t)((sunday0 + 6u) % 7u);
 }
 
 /**
@@ -920,8 +1394,10 @@ static void timer_ring_task(void *arg) {
  * 传入参数：无
  * 做哪些处理：
  *   1. RTC 未就绪、读取失败、OS 停振（时间不可信）时跳过匹配；
- *   2. 逐项比较时/分并在同一分钟内只触发一次（"分钟键"去重）；
- *   3. 触发时逐项发布 EVENT_TIMER_ALARM_FIRED；若当前没有响铃请求，
+ *   2. 由年月日推算星期，逐项检查小时/分钟、启用标志与 days_mask
+ *      （0 视为每天）；
+ *   3. 同一分钟内只触发一次（"分钟键"去重）；
+ *   4. 触发时逐项发布 EVENT_TIMER_ALARM_FIRED；若当前没有响铃请求，
  *      再启动一次响铃。
  * 返回哪些值：无
  */
@@ -967,6 +1443,9 @@ static void alarm_tick(void) {
                        ((uint32_t)time.day - 1u);
     uint32_t minute_key = day_key * 1440u + (uint32_t)time.hour * 60u + (uint32_t)time.minute;
 
+    /* 星期由日期现算，bit0=周一 … bit6=周日，与 days_mask 的编码一致。 */
+    uint8_t weekday_bit = (uint8_t)(1u << weekday_monday0(time.year, time.month, time.day));
+
     uint8_t fired[TIMER_SERVICE_ALARM_COUNT];
     uint8_t fired_count = 0;
     bool need_ring = false;
@@ -975,6 +1454,9 @@ static void alarm_tick(void) {
     for (uint8_t i = 0; i < TIMER_SERVICE_ALARM_COUNT; i++) {
         if (!s_alarms[i].enabled) continue;
         if (s_alarms[i].hours != time.hour || s_alarms[i].minutes != time.minute) continue;
+        /* days_mask == 0 表示每天；否则当天对应的 bit 必须置位。 */
+        if (s_alarms[i].days_mask != 0 &&
+            (s_alarms[i].days_mask & weekday_bit) == 0) continue;
         if (s_alarm_last_minute[i] == minute_key) continue;
 
         s_alarm_last_minute[i] = minute_key;
@@ -1082,11 +1564,46 @@ esp_err_t timer_service_init(void) {
     alarm_load_from_nvs();
     tone_generate();
 
+    /* 自定义铃声的解码器与缓冲：一次性分配，响铃路径里不再 malloc。
+       任何一步失败都只让"自定义铃声"降级为方波，闹钟本身不受影响。 */
+    s_ring_decoder = NULL;
+    s_ring_read_buf = NULL;
+    s_ring_pcm_stereo = NULL;
+    s_ring_pcm_mono = NULL;
+    esp_err_t ring_decoder_err = minimp3_adapter_create(&s_ring_decoder);
+    if (ring_decoder_err == ESP_OK) {
+        s_ring_read_buf = (uint8_t *)heap_caps_malloc(
+            RING_READ_BUF_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_ring_pcm_stereo = (int16_t *)heap_caps_malloc(
+            (size_t)MINIMP3_ADAPTER_MAX_SAMPLES * sizeof(int16_t),
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_ring_pcm_mono = (int16_t *)heap_caps_malloc(
+            (size_t)RING_MONO_SAMPLES * sizeof(int16_t),
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (ring_decoder_err != ESP_OK || s_ring_read_buf == NULL ||
+        s_ring_pcm_stereo == NULL || s_ring_pcm_mono == NULL) {
+        ESP_LOGW(TAG, "自定义铃声资源分配失败，所有闹钟将使用内置方波");
+        heap_caps_free(s_ring_read_buf);
+        heap_caps_free(s_ring_pcm_stereo);
+        heap_caps_free(s_ring_pcm_mono);
+        s_ring_read_buf = NULL;
+        s_ring_pcm_stereo = NULL;
+        s_ring_pcm_mono = NULL;
+        if (s_ring_decoder != NULL) {
+            minimp3_adapter_destroy(s_ring_decoder);
+            s_ring_decoder = NULL;
+        }
+    }
+
     if (xTaskCreate(timer_ring_task, "timer_ring", RING_TASK_STACK, NULL,
                     RING_TASK_PRIORITY, &s_ring_task) != pdPASS) {
         /* 没有响铃任务只是听不到声音，报警事件仍然发布，因此不判为初始化失败。 */
         s_ring_task = NULL;
-        ESP_LOGW(TAG, "响铃任务创建失败——闹钟将只报警不发声");
+        ESP_LOGW(TAG, "响铃任务创建失败——闹钟将只报警不发声（栈 %u 字节；内部内存空闲 %u，最大连续块 %u）",
+                 (unsigned)RING_TASK_STACK,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     }
 
     s_initialized = true;
@@ -1104,7 +1621,8 @@ esp_err_t timer_service_init(void) {
         return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "计时服务已就绪（倒计时 %u 秒，%u 个闹钟）",
-             (unsigned)COUNTDOWN_DEFAULT_SEC, (unsigned)TIMER_SERVICE_ALARM_COUNT);
+    ESP_LOGI(TAG, "计时服务已就绪（倒计时 %u 秒，%u 个闹钟，自定义铃声%s）",
+             (unsigned)COUNTDOWN_DEFAULT_SEC, (unsigned)TIMER_SERVICE_ALARM_COUNT,
+             (s_ring_decoder != NULL) ? "可用" : "不可用");
     return ESP_OK;
 }

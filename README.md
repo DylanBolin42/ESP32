@@ -57,10 +57,12 @@
 | `EVENT_BATTERY_UPDATE` | `0x0020` | PMIC 电池电量/状态更新 | `uint8_t percent` (`BatteryService`) |
 | `EVENT_RTC_TICK` | `0x0030` | RTC 硬件时间每秒/每分 Tick | `rtc_time_t` (`RTCService`) |
 | `EVENT_UI_SWIPE_DOWN` | `0x0040` | 从屏幕顶部下拉 | 无载荷 (`ui_input.c`)，用于打开控制中心 |
-| `EVENT_UI_SWIPE_UP` | `0x0041` | 从屏幕底部上滑 | 无载荷 (`ui_input.c`) |
-| `EVENT_UI_TOUCH_DOWN` | `0x0042` | `ui_touch_payload_t`（屏幕坐标，`services/ui_events.h`） |
-| `EVENT_UI_TOUCH_MOVE` | `0x0043` | 同上，坐标有变化才发布 |
-| `EVENT_UI_TOUCH_UP` | `0x0044` | 同上，坐标为抬起点 |
+| `EVENT_UI_SWIPE_UP` | `0x0041` | **已停用**（原「从底部上滑返回」，改为 `0x0045` 横向右滑） | 编号留空不复用 |
+| `EVENT_UI_TOUCH_DOWN` | `0x0042` | 手指按下 | `ui_touch_payload_t`（屏幕坐标，`services/ui_events.h`） |
+| `EVENT_UI_TOUCH_MOVE` | `0x0043` | 手指移动 | 同上，坐标有变化才发布 |
+| `EVENT_UI_TOUCH_UP` | `0x0044` | 手指抬起 | 同上，坐标为抬起点 |
+| `EVENT_UI_SWIPE_RIGHT` | `0x0045` | 横向右滑（返回主界面） | 无载荷 (`ui_input.c`)。起点到终点横向 ≥ 100 px、纵向 ≤ 60 px |
+| `EVENT_UI_TOUCH_LONG_PRESS` | `0x0046` | 触摸长按满 2 秒 | `ui_touch_payload_t`（长按点）。每次按压只发一次，**之后不再发本次 `TOUCH_UP`** |
 | `EVENT_TIMER_COUNTDOWN_DONE` | `0x0070` | 无载荷 (`TimerService`)，倒计时归零 |
 | `EVENT_TIMER_ALARM_FIRED` | `0x0071` | `timer_alarm_event_t` (`TimerService`) |
 | `EVENT_SECURITY_PROMPT_SHOWN` | `0x0100` | 安全确认弹窗已在屏幕上 | 无载荷 (`ui_prompt.c`)，BOOT/手势据此让位给 CTAP2 |
@@ -190,6 +192,12 @@ LVGL **9.6** 由 IDF 组件管理器引入（`components/services/idf_component.
 为什么不用局部窗口传输：本面板实测对任意小窗口的刷新会出毛边锯齿，整屏窗口稳定。
 代价是每帧一次 368×448×2 = 322 KB 的传输，80 MHz QSPI 下约 14.7 ms，实测约 50 fps。
 
+**单笔 SPI 事务上限 16 KB**（`amoled_panel.c` 的 `LCD_MAX_TRANSFER_BYTES`）。ESP32-S3 的
+GPSPI DMA 读不到 PSRAM，`spi_master` 会为每笔事务先在内部 RAM 里分配一块同样大小的临时
+DMA 缓冲再拷贝；整屏一次传完要求内部 RAM 有连续的 322 KB 空闲区间。启用 BLE 后实测内部
+DMA 最大空闲块只剩 31 KB，整屏单笔传输每帧都返回 `ESP_ERR_NO_MEM`（屏幕一直黑）。16 KB
+分块后由 esp_lcd 用多笔事务完成同一次整屏刷新（CS 保持有效），临时缓冲降到 16 KB。
+
 > **字体坑**：`lv_font_conv` 默认输出压缩格式，而 `LV_USE_FONT_COMPRESSED` 默认是关的，
 > 后果是字形被静默画成空白（不报错）。生成字体一律加 `--no-compress`。
 
@@ -216,18 +224,28 @@ LVGL **9.6** 由 IDF 组件管理器引入（`components/services/idf_component.
 
 | App（注册名） | 作用 | 依赖服务 |
 | :--- | :--- | :--- |
-| `home` | 时钟主页：RTC 时间、触摸设时 | `RTCService` |
+| `home` | 时钟主页：RTC 时间；长按钟面 2 秒用五个滚轮设时 | `RTCService` |
 | `menu` | 按注册表自动枚举应用，两列网格切换 | `AppManager` |
-| `control` | 顶部下拉进入：亮度/音量滑条、电池百分比 | `DeviceService`、`BatteryService` |
-| `countdown` | 倒计时，BOOT 短按开始/暂停 | `TimerService` |
+| `control` | 顶部下拉进入：亮度/音量滑条、电池百分比、蓝牙扫描与连接 | `DeviceService`、`BatteryService`、`BleService` |
+| `countdown` | 倒计时，BOOT 短按开始/暂停；长按时间 2 秒用滚轮设时长 | `TimerService` |
 | `stopwatch` | 秒表与计次，BOOT 短按开始/计次/继续 | `TimerService` |
-| `alarm` | 4 个闹钟，按 RTC 触发并响铃 | `TimerService` |
-| `music` | SD 卡曲库、筛选、播放控制 | `MusicService` |
+| `alarm` | 4 个闹钟：重复规则（每天/工作日/周末/自定义）、SD 卡自定义铃声；长按行 2 秒编辑 | `TimerService`、`MusicService` |
+| `music` | SD 卡曲库、拖动滚动列表、筛选、播放控制 | `MusicService` |
+| `ring` | 闹钟触发的整屏响铃界面，覆盖当前任何界面；**不是菜单入口** | `TimerService` |
 
 导航总则：**BOOT 短按由前台 App 用**（开始/暂停/计次/播放暂停），**BOOT 长按
-（800 ms）在任何界面都回主界面**，上滑手势同样回主界面。这条逃逸路径是实机
+（800 ms）在任何界面都回主界面**，**横向右滑**同样回主界面。这条逃逸路径是实机
 验证时补的：倒计时这类界面会把 BOOT 短按全部消费掉，没有它就只能重启设备。
 主页上短按 BOOT 打开应用菜单；控制中心里短按 BOOT 关闭面板。
+
+**触摸编辑一律是长按 2 秒**：单击只用来选中/启停，不再进入编辑。时钟、倒计时、
+闹钟的设值都用 `components/apps/include/UiWidgets.h` 里的 `UiWheel`（竖直滚轮），
+音乐列表用同一文件里的 `UiScrollList`（可拖动滚动、吸附、滚动条）。两者都是用
+`ui_draw` 原语自己按帧挪位置的保留模式控件，不是 LVGL 控件。
+
+`ring` 由 `AppManager` 订阅 `EVENT_TIMER_ALARM_FIRED` 后强制切换进来，关闭时
+（Dismiss / 短按 BOOT）切回响铃前所在界面。响铃期间 BOOT 长按被忽略——否则
+铃声还在响、界面已经被送回主页，用户既看不到也关不掉。
 
 几个必须知道的实现约定：
 
@@ -235,11 +253,24 @@ LVGL **9.6** 由 IDF 组件管理器引入（`components/services/idf_component.
   所以倒计时/秒表/闹钟必须由 `TimerService` 持有，切界面不停表。
 - **音频通路走租约**：音乐播放器与闹钟响铃共用 ES8311。两边都必须
   `audio_hal_acquire(owner, rate)` / `audio_hal_release(owner)`，最后一个使用方
-  归还时才真正关闭 codec。采样率冲突时 `acquire` 返回忙，闹钟降级为「只报警不发声」，
-  而不是把正在播放的音乐关掉。
+  归还时才真正关闭 codec。闹钟触发时 `MusicService` 订阅
+  `EVENT_TIMER_ALARM_FIRED` 主动停播并归还租约，让铃声能拿到通路（关闭闹钟后
+  **不会**自动恢复音乐）；自定义铃声打不开时回退到内置方波。
+- **蓝牙是 BLE central**：`BleService` 经 `ble_hal` 驱动 NimBLE，只做扫描、
+  连接与断开（不做外设/广播）。控制中心里的「Bluetooth」行进入全屏页；
+  BLE 初始化失败只降级为 `Off`，不影响开机。
+  `CONFIG_BT_NIMBLE_EXT_ADV=y` 与 `CONFIG_BT_NIMBLE_TRANSPORT_EVT_SIZE=257`
+  必须成对出现：前者让主机收到 LE 扩展广播（只发扩展广播的新设备否则永远
+  扫不到），后者的 Kconfig 默认值只对该符号从未被写过时生效——旧的 `sdkconfig`
+  里它已经被固化成 70，扫到扩展广播时 NimBLE 会打印 HCI 缓冲超限并复位主机。
 - **音量只有一个真相源**：硬件。持久化归控制中心 App（键 `volume`），
   `MusicService` 只下发不落盘；开机由 `services_init_all()` 这个装配点读回并注入，
   所以不必打开一次控制中心才生效。
+- **MP3 时长优先取 VBR 头里的帧数**：`Xing` / `Info` / `VBRI` 头记录了精确的
+  总帧数，按每帧采样数换算即可；没有 VBR 头才退回 ID3 的 `TLEN`，再退回
+  「文件大小 ÷ 首帧码率」。最后这条只对 CBR 成立——VBR 文件的第一个帧就是
+  Xing 头帧，它声明的码率往往是最低档（32 kbps），直接拿来估算会把 4 分 39 秒
+  算成 20 分 29 秒。
 - **SD 卡不是必需品**：未插卡时 `MusicService` 初始化仍返回成功，界面显示
   `"No SD card"`，其它功能不受影响。
 - **SD 卡支持 FAT32 与 exFAT**：项目复制了 ESP-IDF 的 `fatfs` 组件到
