@@ -1777,7 +1777,10 @@ esp_err_t music_service_init(void)
     }
     if (xTaskCreate(playback_task, "music_play", MUSIC_PLAY_TASK_STACK, NULL,
                     MUSIC_PLAY_TASK_PRIO, &s_play_task_handle) != pdPASS) {
-        ESP_LOGE(TAG, "播放任务创建失败");
+        ESP_LOGE(TAG, "播放任务创建失败（栈 %u 字节；内部内存空闲 %u，最大连续块 %u）",
+                 (unsigned)MUSIC_PLAY_TASK_STACK,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         s_play_task_handle = NULL;
         init_err = ESP_ERR_INVALID_STATE;
         goto fail;

@@ -69,6 +69,13 @@ CONFIG_LV_FONT_MONTSERRAT_24=y
 CONFIG_LV_FONT_MONTSERRAT_28=y
 CONFIG_LV_FONT_MONTSERRAT_48=y
 
+# LVGL 默认自带一块 64 KB 的静态内存池（.bss，占内部 RAM）。S3R8 的内部
+# DRAM 在启用 BLE 后非常紧张：64 KB 静态池 + NimBLE + 多个任务栈之后，
+# 连 music_play 的 32 KB 栈都创建不出来。改走 C 库 malloc/free 后，
+# 这块池改由 esp heap 按需分配（小于 16 KB 的仍落内部 RAM，大块进 PSRAM），
+# 静态占用归零，内部 RAM 多出 64 KB 余量。
+CONFIG_LV_USE_CLIB_MALLOC=y
+
 # ---- LVGL 刷新周期 ----
 #
 # 默认 33 ms（约 30 fps）。屏幕是整屏刷新，真正瓶颈在 QSPI 传输；

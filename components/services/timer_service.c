@@ -1600,7 +1600,10 @@ esp_err_t timer_service_init(void) {
                     RING_TASK_PRIORITY, &s_ring_task) != pdPASS) {
         /* 没有响铃任务只是听不到声音，报警事件仍然发布，因此不判为初始化失败。 */
         s_ring_task = NULL;
-        ESP_LOGW(TAG, "响铃任务创建失败——闹钟将只报警不发声");
+        ESP_LOGW(TAG, "响铃任务创建失败——闹钟将只报警不发声（栈 %u 字节；内部内存空闲 %u，最大连续块 %u）",
+                 (unsigned)RING_TASK_STACK,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     }
 
     s_initialized = true;

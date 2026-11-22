@@ -15,6 +15,7 @@
 
 #include "hal_layer/ble_hal.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
@@ -41,9 +42,28 @@ static const char *TAG = "BLE_HAL";
 #define BLE_HAL_SCAN_ITVL   16
 #define BLE_HAL_SCAN_WINDOW 16
 
+/** 扫描响应名称缓存条数。
+ *
+ * 主动扫描时广播包与扫描响应是两个独立事件，先后顺序不保证。小度音箱这类
+ * 设备的名字只放在扫描响应里：如果响应先到、可连接广播后到，名字就会丢，
+ * 列表里只剩一个 MAC。这里按地址暂存扫描响应里的名字，等对应的可连接广播
+ * 出现（或表满换出条目后）再补上。 */
+#define BLE_HAL_PENDING_NAMES 8
+
 /** 内部扫描结果表 */
 static ble_hal_device_t s_results[BLE_HAL_MAX_RESULTS];
 static size_t           s_result_count;
+
+/** 扫描响应名称缓存（见 BLE_HAL_PENDING_NAMES） */
+typedef struct {
+    bool    used;
+    uint8_t addr[6];
+    uint8_t addr_type;
+    char    name[BLE_HAL_NAME_MAX];
+} ble_hal_pending_name_t;
+
+static ble_hal_pending_name_t s_pending_names[BLE_HAL_PENDING_NAMES];
+static uint32_t               s_pending_next;
 
 /** 连接状态 */
 static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
@@ -165,13 +185,117 @@ static void parse_adv_name(const uint8_t *data, uint8_t len, char *out, size_t c
 }
 
 /**
+ * @brief 按地址在扫描响应名称缓存里查找
+ *
+ * @details 传入参数：
+ *   - addr / addr_type: [in] 目标地址
+ * 做哪些处理：线性查找。调用方必须已持有 s_lock。
+ * 返回哪些值：名称指针（缓存内部，调用方拷走），未命中返回 NULL
+ */
+static const char *pending_name_locked(const uint8_t addr[6], uint8_t addr_type) {
+    for (size_t i = 0; i < BLE_HAL_PENDING_NAMES; i++) {
+        if (s_pending_names[i].used &&
+            s_pending_names[i].addr_type == addr_type &&
+            memcmp(s_pending_names[i].addr, addr, 6) == 0) {
+            return s_pending_names[i].name;
+        }
+    }
+    return NULL;
+}
+
+/**
+ * @brief 记录一条扫描响应里的名称
+ *
+ * @details 传入参数：
+ *   - addr / addr_type: [in] 来源地址
+ *   - name: [in] 非空名称
+ * 做哪些处理：同地址已缓存则原位更新，否则按环形顺序占用一个槽位。
+ *            调用方必须已持有 s_lock。
+ * 返回哪些值：无
+ */
+static void pending_name_put_locked(const uint8_t addr[6], uint8_t addr_type,
+                                    const char *name) {
+    ble_hal_pending_name_t *slot = NULL;
+    for (size_t i = 0; i < BLE_HAL_PENDING_NAMES; i++) {
+        if (s_pending_names[i].used &&
+            s_pending_names[i].addr_type == addr_type &&
+            memcmp(s_pending_names[i].addr, addr, 6) == 0) {
+            slot = &s_pending_names[i];
+            break;
+        }
+    }
+    if (slot == NULL) {
+        slot = &s_pending_names[s_pending_next % BLE_HAL_PENDING_NAMES];
+        s_pending_next++;
+        memset(slot, 0, sizeof(*slot));
+        slot->used = true;
+        memcpy(slot->addr, addr, sizeof(slot->addr));
+        slot->addr_type = addr_type;
+    }
+    strncpy(slot->name, name, sizeof(slot->name) - 1);
+    slot->name[sizeof(slot->name) - 1] = '\0';
+}
+
+/**
+ * @brief 从扫描表里挑一个可以被新设备替换的条目
+ *
+ * @details 传入参数：无
+ * 做哪些处理：优先换出**没有名称**的条目（列表里显示 Unknown 的那些），
+ *            同类里挑 RSSI 最弱的；全都有名字时换出 RSSI 最弱的。
+ *            扫描表只有固定槽位，先到先得会让密集环境里的具名设备永远进不来
+ *            ——小度音箱就是被一堆无名的手机/耳机广播挤出列表的。
+ *            调用方必须已持有 s_lock。
+ * 返回哪些值：条目的下标；表为空时返回 -1
+ */
+static int pick_victim_locked(void) {
+    int unnamed = -1;
+    int weakest = -1;
+    for (size_t i = 0; i < s_result_count; i++) {
+        const ble_hal_device_t *slot = &s_results[i];
+        if (weakest < 0 || slot->rssi < s_results[weakest].rssi) {
+            weakest = (int)i;
+        }
+        if (slot->name[0] == '\0' &&
+            (unnamed < 0 || slot->rssi < s_results[unnamed].rssi)) {
+            unnamed = (int)i;
+        }
+    }
+    return (unnamed >= 0) ? unnamed : weakest;
+}
+
+/**
+ * @brief 广播结果排序：有名字的在前，其次可连接的，再按 RSSI 从强到弱
+ *
+ * @details 传入参数：
+ *   - pa / pb: [in] ble_hal_device_t 指针（qsort 比较器）
+ * 做哪些处理：只读比较，不修改数据。
+ * 返回哪些值：负/零/正，含义同 qsort
+ */
+static int device_cmp(const void *pa, const void *pb) {
+    const ble_hal_device_t *a = (const ble_hal_device_t *)pa;
+    const ble_hal_device_t *b = (const ble_hal_device_t *)pb;
+    const bool a_named = (a->name[0] != '\0');
+    const bool b_named = (b->name[0] != '\0');
+    if (a_named != b_named) {
+        return a_named ? -1 : 1;
+    }
+    if (a->connectable != b->connectable) {
+        return a->connectable ? -1 : 1;
+    }
+    if (a->rssi != b->rssi) {
+        return (a->rssi > b->rssi) ? -1 : 1;
+    }
+    return 0;
+}
+
+/**
  * @brief 在扫描表里按地址查找条目
  *
  * @details
  * 传入参数：
  *   - addr: [in] 6 字节地址
  *   - addr_type: [in] 地址类型
- * 做哪些处理：线性查找（最多 16 条）。调用方必须已持有 s_lock。
+ * 做哪些处理：线性查找（最多 BLE_HAL_MAX_RESULTS 条）。调用方必须已持有 s_lock。
  * 返回哪些值：条目下标，或 -1（未找到）
  */
 static int find_result_locked(const uint8_t addr[6], uint8_t addr_type) {
@@ -191,8 +315,10 @@ static int find_result_locked(const uint8_t addr[6], uint8_t addr_type) {
  * 传入参数：
  *   - disc: [in] NimBLE 发现的广播描述
  * 做哪些处理：
- *     - 可连接广播：已有地址则更新 RSSI/名称，否则追加（最多 16 条）；
- *     - 扫描响应：只更新已有条目的名称与 RSSI，不新增条目；
+ *     - 可连接广播：已有地址则更新 RSSI/名称，否则追加；表满时换出
+ *       无名条目（见 pick_victim_locked），保证具名设备能进列表；
+ *     - 扫描响应：已有条目则更新名称与 RSSI；没有条目就把名称存入
+ *       扫描响应名称缓存，等广播出现时补名；
  *     - 不可连接广播：忽略。
  * 返回哪些值：无
  */
@@ -225,17 +351,44 @@ static void handle_disc(const struct ble_gap_disc_desc *disc) {
         if (name[0] != '\0') {
             memcpy(slot->name, name, sizeof(slot->name));
             slot->name[sizeof(slot->name) - 1] = '\0';
+        } else if (slot->name[0] == '\0') {
+            /* 名字可能早就随扫描响应缓存下来了。 */
+            const char *cached = pending_name_locked(disc->addr.val, disc->addr.type);
+            if (cached != NULL) {
+                strncpy(slot->name, cached, sizeof(slot->name) - 1);
+                slot->name[sizeof(slot->name) - 1] = '\0';
+            }
         }
-    } else if (connectable && s_result_count < BLE_HAL_MAX_RESULTS) {
-        ble_hal_device_t *slot = &s_results[s_result_count];
-        memset(slot, 0, sizeof(*slot));
-        memcpy(slot->addr, disc->addr.val, sizeof(slot->addr));
-        slot->addr_type = disc->addr.type;
-        slot->connectable = true;
-        slot->rssi = disc->rssi;
-        memcpy(slot->name, name, sizeof(slot->name));
-        slot->name[sizeof(slot->name) - 1] = '\0';
-        s_result_count++;
+    } else if (is_scan_rsp) {
+        if (name[0] != '\0') {
+            pending_name_put_locked(disc->addr.val, disc->addr.type, name);
+        }
+    } else {
+        int slot_index;
+        if (s_result_count < BLE_HAL_MAX_RESULTS) {
+            slot_index = (int)s_result_count;
+            s_result_count++;
+        } else {
+            slot_index = pick_victim_locked();
+        }
+        if (slot_index >= 0) {
+            ble_hal_device_t *slot = &s_results[slot_index];
+            memset(slot, 0, sizeof(*slot));
+            memcpy(slot->addr, disc->addr.val, sizeof(slot->addr));
+            slot->addr_type = disc->addr.type;
+            slot->connectable = true;
+            slot->rssi = disc->rssi;
+            if (name[0] != '\0') {
+                memcpy(slot->name, name, sizeof(slot->name));
+                slot->name[sizeof(slot->name) - 1] = '\0';
+            } else {
+                const char *cached = pending_name_locked(disc->addr.val, disc->addr.type);
+                if (cached != NULL) {
+                    strncpy(slot->name, cached, sizeof(slot->name) - 1);
+                    slot->name[sizeof(slot->name) - 1] = '\0';
+                }
+            }
+        }
     }
     portEXIT_CRITICAL(&s_lock);
 }
@@ -410,6 +563,8 @@ esp_err_t ble_hal_start_scan(void) {
     }
     /* 新一次扫描从空表开始；上一次的结果不再代表当前环境。 */
     s_result_count = 0;
+    memset(s_pending_names, 0, sizeof(s_pending_names));
+    s_pending_next = 0;
     s_scanning = true;
     const uint32_t scan_gen = ++s_scan_gen;
     const uint8_t own_addr_type = s_own_addr_type;
@@ -607,6 +762,10 @@ esp_err_t ble_hal_get_scan_results(ble_hal_device_t *out, size_t capacity,
     }
     memcpy(out, s_results, n * sizeof(s_results[0]));
     portEXIT_CRITICAL(&s_lock);
+
+    /* 复制出来之后再排序：qsort 不能放在临界区里做。具名设备排前面，
+       否则固定槽位里的无名广播会把有用的条目挤出可见的 5 行。 */
+    qsort(out, n, sizeof(out[0]), device_cmp);
 
     *out_count = n;
     return ESP_OK;

@@ -36,6 +36,9 @@ static uint8_t          *s_fb1;     /**< PSRAM 局部渲染缓冲 1 */
 static uint8_t          *s_fb2;     /**< PSRAM 局部渲染缓冲 2（双缓冲） */
 static uint8_t          *s_fb_full; /**< PSRAM 整屏合成缓冲（每次整屏传输的来源） */
 static volatile bool     s_full_dirty; /**< 整屏合成缓冲是否有未发送的更新 */
+static uint32_t          s_flush_count;   /**< 整屏刷新统计窗口内的帧数 */
+static uint64_t          s_flush_us_sum;  /**< 窗口内传输总耗时（微秒） */
+static uint64_t          s_flush_us_max;  /**< 窗口内单帧最大耗时（微秒） */
 static lv_display_t     *s_disp;    /**< LVGL 显示对象 */
 static lv_indev_t       *s_indev;   /**< LVGL 输入设备（触摸） */
 
@@ -175,12 +178,31 @@ void lvgl_adapter_tick(void) {
             .x2 = BOARD_LCD_WIDTH - 1,
             .y2 = BOARD_LCD_HEIGHT - 1,
         };
+        const int64_t flush_start_us = esp_timer_get_time();
         esp_err_t err = display_hal_flush(&full, (const uint16_t *)s_fb_full);
+        const int64_t flush_us = esp_timer_get_time() - flush_start_us;
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "整屏传输失败: %s（DMA 最大空闲块 %u 字节，源指针 DMA 可达=%d）",
                      esp_err_to_name(err),
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
                      (int)esp_ptr_dma_capable(s_fb_full));
+        } else {
+            /* 每 300 帧报一次耗时，用来判断"卡顿"是渲染/排布还是 SPI 传输。
+               正常整屏约 10-20 ms；明显更大说明该调分块大小或减少重排。 */
+            s_flush_count++;
+            s_flush_us_sum += (uint64_t)flush_us;
+            if (flush_us > s_flush_us_max) {
+                s_flush_us_max = flush_us;
+            }
+            if (s_flush_count >= 300) {
+                ESP_LOGI(TAG, "整屏刷新统计：%u 帧，平均 %llu µs，最大 %llu µs",
+                         (unsigned)s_flush_count,
+                         (unsigned long long)(s_flush_us_sum / s_flush_count),
+                         (unsigned long long)s_flush_us_max);
+                s_flush_count = 0;
+                s_flush_us_sum = 0;
+                s_flush_us_max = 0;
+            }
         }
     }
 }
