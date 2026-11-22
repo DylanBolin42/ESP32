@@ -1,0 +1,10 @@
+# 完整版依赖 (需要Textual TUI)
+textual>=0.40.0
+requests>=2.28.0
+pyserial>=3.5.0
+esptool>=4.5.0
+
+# 简化版只需要
+# requests>=2.28.0
+# pyserial>=3.5.0
+# esptool>=4.5.0

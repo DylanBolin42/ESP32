@@ -1,0 +1,352 @@
+{
+  "categories": [
+    {
+      "name": "系统核心",
+      "description": "ESP32-S3系统核心组件",
+      "icon": "🔧",
+      "modules": [
+        {
+          "id": "bootloader",
+          "name": "Bootloader",
+          "description": "ESP32-S3引导程序，必须烧录",
+          "file": "bootloader/bootloader.bin",
+          "address": "0x0",
+          "required": true,
+          "dependencies": [],
+          "github": {
+            "repo": "espressif/esp-idf",
+            "path": "components/bootloader/subproject/main/bootloader.bin",
+            "branch": "release/v5.0"
+          }
+        },
+        {
+          "id": "partition_table",
+          "name": "分区表",
+          "description": "Flash分区表配置",
+          "file": "partition_table/partition-table.bin",
+          "address": "0x8000",
+          "required": true,
+          "dependencies": ["bootloader"],
+          "github": {
+            "repo": "waveshareteam/ESP32-S3-Touch-AMOLED-1.8",
+            "path": "build/partition_table/partition-table.bin",
+            "branch": "main"
+          }
+        },
+        {
+          "id": "ota_data",
+          "name": "OTA初始数据",
+          "description": "OTA更新所需的初始数据",
+          "file": "ota_data_initial.bin",
+          "address": "0x11000",
+          "required": false,
+          "dependencies": ["partition_table"],
+          "github": {
+            "repo": "espressif/esp-idf",
+            "path": "examples/system/ota/ota_example/ota_data_initial.bin",
+            "branch": "release/v5.0"
+          }
+        }
+      ]
+    },
+    {
+      "name": "显示驱动",
+      "description": "AMOLED显示屏驱动和图形库",
+      "icon": "📺",
+      "modules": [
+        {
+          "id": "display_driver",
+          "name": "显示驱动",
+          "description": "AMOLED 1.8寸屏幕驱动（SSD1306/SSD1331）",
+          "file": "lib/display/display_driver.a",
+          "address": "0x10000",
+          "required": false,
+          "dependencies": ["partition_table"],
+          "github": {
+            "repo": "waveshareteam/ESP32-S3-Touch-AMOLED-1.8",
+            "path": "lib/display/display_driver.a",
+            "branch": "main"
+          }
+        },
+        {
+          "id": "lvgl",
+          "name": "LVGL图形库",
+          "description": "Light and Versatile Graphics Library",
+          "file": "lib/graphics/lvgl.a",
+          "address": "0x20000",
+          "required": false,
+          "dependencies": ["display_driver"],
+          "github": {
+            "repo": "lvgl/lvgl",
+            "path": "build/liblvgl.a",
+            "branch": "release/v8.3"
+          }
+        },
+        {
+          "id": "touch_driver",
+          "name": "触摸驱动",
+          "description": "电容触摸屏驱动（GT911/CST816）",
+          "file": "lib/touch/touch_driver.a",
+          "address": "0x30000",
+          "required": false,
+          "dependencies": [],
+          "github": {
+            "repo": "waveshareteam/ESP32-S3-Touch-AMOLED-1.8",
+            "path": "lib/touch/touch_driver.a",
+            "branch": "main"
+          }
+        },
+        {
+          "id": "ui_demo",
+          "name": "UI演示",
+          "description": "触摸屏UI演示程序",
+          "file": "bin/ui_demo.bin",
+          "address": "0x40000",
+          "required": false,
+          "dependencies": ["lvgl", "touch_driver"],
+          "github": {
+            "repo": "waveshareteam/ESP32-S3-Touch-AMOLED-1.8",
+            "path": "build/ui_demo.bin",
+            "branch": "main"
+          }
+        }
+      ]
+    },
+    {
+      "name": "无线通信",
+      "description": "WiFi、Bluetooth和网络功能",
+      "icon": "📶",
+      "modules": [
+        {
+          "id": "wifi_firmware",
+          "name": "WiFi固件",
+          "description": "ESP32-S3 WiFi固件",
+          "file": "bin/wifi_firmware.bin",
+          "address": "0x50000",
+          "required": false,
+          "dependencies": [],
+          "github": {
+            "repo": "espressif/esp-idf",
+            "path": "components/wifi/firmware/wifi_firmware.bin",
+            "branch": "release/v5.0"
+          }
+        },
+        {
+          "id": "http_client",
+          "name": "HTTP客户端",
+          "description": "HTTP/HTTPS客户端库",
+          "file": "lib/network/http_client.a",
+          "address": "0x60000",
+          "required": false,
+          "dependencies": ["wifi_firmware"],
+          "github": {
+            "repo": "espressif/esp-idf",
+            "path": "components/http_client/libhttp_client.a",
+            "branch": "release/v5.0"
+          }
+        },
+        {
+          "id": "mqtt_client",
+          "name": "MQTT客户端",
+          "description": "MQTT协议客户端",
+          "file": "lib/network/mqtt_client.a",
+          "address": "0x70000",
+          "required": false,
+          "dependencies": ["wifi_firmware"],
+          "github": {
+            "repo": "espressif/esp-mqtt",
+            "path": "build/libmqtt_client.a",
+            "branch": "main"
+          }
+        },
+        {
+          "id": "ble_stack",
+          "name": "BLE协议栈",
+          "description": "Bluetooth Low Energy协议栈",
+          "file": "bin/ble_stack.bin",
+          "address": "0x80000",
+          "required": false,
+          "dependencies": [],
+          "github": {
+            "repo": "espressif/esp-idf",
+            "path": "components/bt/bluedroid/libble_stack.a",
+            "branch": "release/v5.0"
+          }
+        }
+      ]
+    },
+    {
+      "name": "传感器",
+      "description": "各类传感器驱动和应用",
+      "icon": "🌡️",
+      "modules": [
+        {
+          "id": "temperature_sensor",
+          "name": "温度传感器",
+          "description": "DS18B20数字温度传感器驱动",
+          "file": "lib/sensors/temperature.a",
+          "address": "0x90000",
+          "required": false,
+          "dependencies": [],
+          "github": {
+            "repo": "espressif/esp-idf",
+            "path": "examples/peripherals/ds18b20/build/libtemperature.a",
+            "branch": "release/v5.0"
+          }
+        },
+        {
+          "id": "imu_sensor",
+          "name": "IMU传感器",
+          "description": "6轴惯性测量单元（MPU6050）",
+          "file": "lib/sensors/imu.a",
+          "address": "0xA0000",
+          "required": false,
+          "dependencies": [],
+          "github": {
+            "repo": "espressif/esp-iot-solution",
+            "path": "components/mpu6050/libmpu6050.a",
+            "branch": "main"
+          }
+        },
+        {
+          "id": "environment_sensor",
+          "name": "环境传感器",
+          "description": "BME280温湿度气压传感器",
+          "file": "lib/sensors/bme280.a",
+          "address": "0xB0000",
+          "required": false,
+          "dependencies": [],
+          "github": {
+            "repo": "espressif/esp-iot-solution",
+            "path": "components/bme280/libbme280.a",
+            "branch": "main"
+          }
+        }
+      ]
+    },
+    {
+      "name": "存储",
+      "description": "文件系统和数据存储",
+      "icon": "💾",
+      "modules": [
+        {
+          "id": "spiffs",
+          "name": "SPIFFS文件系统",
+          "description": "SPI Flash文件系统",
+          "file": "bin/spiffs.bin",
+          "address": "0xC0000",
+          "required": false,
+          "dependencies": ["partition_table"],
+          "github": {
+            "repo": "espressif/esp-idf",
+            "path": "components/spiffs/build/spiffs.bin",
+            "branch": "release/v5.0"
+          }
+        },
+        {
+          "id": "fatfs",
+          "name": "FAT文件系统",
+          "description": "FAT32文件系统支持",
+          "file": "lib/storage/fatfs.a",
+          "address": "0xD0000",
+          "required": false,
+          "dependencies": [],
+          "github": {
+            "repo": "espressif/esp-idf",
+            "path": "components/fatfs/libfatfs.a",
+            "branch": "release/v5.0"
+          }
+        },
+        {
+          "id": "nvs",
+          "name": "NVS存储",
+          "description": "非易失性存储",
+          "file": "lib/storage/nvs.a",
+          "address": "0xE0000",
+          "required": false,
+          "dependencies": ["partition_table"],
+          "github": {
+            "repo": "espressif/esp-idf",
+            "path": "components/nvs_flash/build/libnvs.a",
+            "branch": "release/v5.0"
+          }
+        }
+      ]
+    },
+    {
+      "name": "应用示例",
+      "description": "完整的应用示例程序",
+      "icon": "🎮",
+      "modules": [
+        {
+          "id": "weather_station",
+          "name": "天气站",
+          "description": "WiFi天气站应用，显示温湿度和天气信息",
+          "file": "bin/weather_station.bin",
+          "address": "0x100000",
+          "required": false,
+          "dependencies": ["wifi_firmware", "http_client", "display_driver", "lvgl", "bme280"],
+          "github": {
+            "repo": "waveshareteam/ESP32-S3-Touch-AMOLED-1.8",
+            "path": "examples/weather_station/weather_station.bin",
+            "branch": "main"
+          }
+        },
+        {
+          "id": "music_player",
+          "name": "音乐播放器",
+          "description": "SD卡音乐播放器，支持MP3格式",
+          "file": "bin/music_player.bin",
+          "address": "0x110000",
+          "required": false,
+          "dependencies": ["fatfs", "display_driver", "touch_driver"],
+          "github": {
+            "repo": "waveshareteam/ESP32-S3-Touch-AMOLED-1.8",
+            "path": "examples/music_player/music_player.bin",
+            "branch": "main"
+          }
+        },
+        {
+          "id": "game_console",
+          "name": "游戏机",
+          "description": "简易游戏机，包含多个小游戏",
+          "file": "bin/game_console.bin",
+          "address": "0x120000",
+          "required": false,
+          "dependencies": ["display_driver", "touch_driver", "lvgl"],
+          "github": {
+            "repo": "waveshareteam/ESP32-S3-Touch-AMOLED-1.8",
+            "path": "examples/game_console/game_console.bin",
+            "branch": "main"
+          }
+        },
+        {
+          "id": "iot_controller",
+          "name": "IoT控制器",
+          "description": "物联网控制器，支持MQTT和本地控制",
+          "file": "bin/iot_controller.bin",
+          "address": "0x130000",
+          "required": false,
+          "dependencies": ["wifi_firmware", "mqtt_client", "display_driver", "touch_driver"],
+          "github": {
+            "repo": "waveshareteam/ESP32-S3-Touch-AMOLED-1.8",
+            "path": "examples/iot_controller/iot_controller.bin",
+            "branch": "main"
+          }
+        }
+      ]
+    }
+  ],
+  "device": {
+    "name": "ESP32-S3-Touch-AMOLED-1.8",
+    "flash_size": "8MB",
+    "port": "/dev/ttyUSB0",
+    "baud_rate": 115200,
+    "default_modules": ["bootloader", "partition_table"]
+  },
+  "github": {
+    "base_url": "https://raw.githubusercontent.com",
+    "api_url": "https://api.github.com",
+    "timeout": 30
+  }
+}
