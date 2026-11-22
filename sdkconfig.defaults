@@ -109,6 +109,20 @@ CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096
 # 控制器活动数：一次扫描 + 一条连接 = 2。默认 6 会为用不到的实例
 # 预留约 828 字节/个的内部 RAM，这里按实际需要收紧。
 CONFIG_BT_CTRL_BLE_MAX_ACT=2
+#
+# 接收 BLE 5 扩展广播（EXT_ADV）。很多新款音箱/耳机只发扩展广播，
+# NimBLE 默认不编译这部分，回调里根本收不到，设备在列表里永远不出现。
+CONFIG_BT_NIMBLE_EXT_ADV=y
+#
+# 扩展广播的 HCI 事件最长 257 字节，而事件缓冲默认只有 70 字节。
+# Kconfig 里这条的默认值虽然写着"开了 EXT_ADV 就取 257"，但只在该符号
+# 从未被写过时才生效——本项目早先生成 sdkconfig 时已经把它固化成 70。
+# 实测症状：扫到一条扩展广播后串口打出
+#   "Received HCI data length at host (81) exceeds maximum configured HCI
+#    event buffer size (70)"
+# 随后 NimBLE 调 ble_hs_sched_reset(BLE_HS_ECONTROLLER)（日志里的"主机复位，
+# 原因 12"），扫描结果与连接状态全部作废。必须显式写到 257。
+CONFIG_BT_NIMBLE_TRANSPORT_EVT_SIZE=257
 
 # ---- 编译优化 ----
 #
