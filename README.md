@@ -1,280 +1,225 @@
-# ESP32-S3 桌面终端固件工程 (Desktop Terminal Firmware)
+# ESP32-S3 Desktop Terminal Firmware
 
-本工程是基于 **ESP-IDF** 的高可扩展、高模块化 ESP32-S3 固件架构项目，专门针对 **Waveshare ESP32-S3-Touch-AMOLED-1.8** 硬件平台设计。
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![ESP-IDF](https://img.shields.io/badge/ESP--IDF-v5.x-blue.svg)](https://docs.espressif.com/projects/esp-idf/en/latest/)
+[![LVGL](https://img.shields.io/badge/LVGL-9.x-green.svg)](https://lvgl.io/)
 
-设备今天做两件事：一是 **FIDO2 / CTAP2.1 passkey 认证器**（USB HID，屏上确认用户到场），
-二是 **桌面终端**——时钟主页、应用菜单、下拉控制中心（亮度/音量/电量）、
-倒计时/秒表/闹钟、microSD 音乐播放器（MP3 播放，M4A 仅解析元数据）。
+> **English** | [中文](README_zh.md)
 
----
-
-## 1. 硬件平台与管脚定义 (Hardware Pinout)
-
-* **芯片**: ESP32-S3R8 (双核 LX7, 8MB PSRAM 已按 Octal 80MHz 启用, 16MB Flash, USB OTG)
-* **显示屏**: 1.8 吋 AMOLED (368x448 像素, **CO5300** QSPI 控制器——不是 SH8601)
-* **触摸**: FT3168 (I2C `0x38`, 中断接 GPIO 21)；供电与复位受 TCA9554 的 0/1/2 脚控制
-* **IO 扩展器**: TCA9554 (I2C `0x20`)
-* **电源管理 (PMIC)**: AXP2101 (I2C `0x34`)
-* **外部 RTC**: PCF85063 (I2C `0x51`)
-* **音频 Codec**: ES8311 (I2C `0x18` + I2S)
-* **六轴 IMU**: QMI8658 (I2C `0x6B`)，已接入 HAL 与 `ImuService`，当前没有前台 App 消费
-
-### 引脚映射表 (Pinout Table)
-
-下表是**实机核对后**的结果，权威来源是 `components/board/include/board_config.h`（唯一允许写引脚的地方）：
-
-| 功能板块 | 总线 / 引脚类型 | GPIO 引脚定义 | 从机地址 / 备注 |
-| :--- | :--- | :--- | :--- |
-| **I2C 主总线** | I2C0 | `SDA: GPIO 15`, `SCL: GPIO 14` | 400 kHz，下列 I2C 器件共用 |
-| **AXP2101 PMIC** | I2C0 | 无 GPIO 中断线接入 | 地址 `0x34`，控制屏与触摸供电 |
-| **PCF85063 RTC** | I2C0 | — | 地址 `0x51`，BCD 实时时钟 |
-| **ES8311 Audio** | I2C0 + I2S0 | `MCLK: 16`, `BCLK: 9`, `LRCK: 45`, `DOUT: 8`, `DIN: 10`, `PA_EN: 46` | 地址 `0x18`，DAC/ADC 与功放开关 |
-| **TCA9554 扩展器** | I2C0 | — | 地址 `0x20`，0/1/2 脚输出控制触摸与显示的供电/复位 |
-| **FT3168 触摸** | I2C0 + GPIO | `INT: GPIO 21` | 地址 `0x38`；**必须先由 TCA9554 上电**，否则整颗芯片在 I2C 上完全不应答 |
-| **QMI8658 IMU** | I2C0 | — | 地址 `0x6B`（备用 `0x6A`），六轴加速度/陀螺 |
-| **microSD** | SDMMC (1-bit) | `CMD: GPIO 1`, `CLK: GPIO 2`, `D0: GPIO 3` | 无卡检测脚、无 CS 线；挂载点 `/sdcard` |
-| **AMOLED 显示屏** | QSPI | `CS: 12`, `PCLK: 11`, `D0: 4`, `D1: 5`, `D2: 6`, `D3: 7` | 368x448，无独立 RST 引脚，初始化走软件复位 |
-| **板载 BOOT 按键** | GPIO | `BOOT: GPIO 0` | 低电平有效；用户到场确认的输入 |
-
-> **历史教训**：本表此前把 GPIO 9–12 同时定义为 QSPI 与 I2S（物理上不可能），
-> 还把面板 RST 写成 GPIO 21（与触摸中断冲突）；I2S 的 DOUT/DIN 也曾写反
-> （10/8）。以上均已按官方 BSP 与实机核对修正。照资料抄表会一直点不亮屏或没声音，
-> 以实机点亮 + I2C 扫描为准。
+**A highly extensible, modular firmware for Waveshare ESP32-S3-Touch-AMOLED-1.8 development board**
 
 ---
 
-## 2. 预定义系统事件与解耦通信流 (Event Bus Specification)
+## 📋 Table of Contents
 
-所有组件解耦通信均基于 `EventBus`，系统预定义事件类型如下：
+- [🎯 Overview](#-overview)
+- [✨ Features](#-features)
+- [🚀 Quick Start](#-quick-start)
+- [📦 Project Structure](#-project-structure)
+- [🏗️ Architecture](#-architecture)
+- [📖 Documentation](#-documentation)
+- [🤝 Contributing](#-contributing)
+- [📜 License](#-license)
+- [📞 Contact](#-contact)
 
-| 事件 ID 宏定义 | 十六进制值 | 事件类型描述 | 载荷结构 / 触发者 |
-| :--- | :--- | :--- | :--- |
-| `EVENT_SYS_BOOT_COMPLETE` | `0x0001` | 系统引导及全服务初始化完成 | 无载荷 (`main.cpp`) |
-| `EVENT_KEY_PRESSED` | `0x0010` | 物理按键 (BOOT / Power) 按下 | 无载荷。**保留但未使用**：BOOT 键的 UI 语义由 `ButtonService` 以下面三个更精确的事件发布；CTAP2 的用户到场仍由 `main/ctap2_glue.c` 直接轮询 GPIO |
-| `EVENT_KEY_BOOT_DOWN` | `0x0011` | BOOT 去抖后的按下沿 | 无载荷 (`ButtonService`)。安全弹窗显示期间不发布 |
-| `EVENT_KEY_BOOT_UP` | `0x0012` | BOOT 去抖后的松开沿 | 无载荷 (`ButtonService`) |
-| `EVENT_KEY_BOOT_LONG` | `0x0013` | BOOT 长按满 800 ms | 无载荷 (`ButtonService`)，每次按压只发一次 |
-| `EVENT_BATTERY_UPDATE` | `0x0020` | PMIC 电池电量/状态更新 | `uint8_t percent` (`BatteryService`) |
-| `EVENT_RTC_TICK` | `0x0030` | RTC 硬件时间每秒/每分 Tick | `rtc_time_t` (`RTCService`) |
-| `EVENT_UI_SWIPE_DOWN` | `0x0040` | 从屏幕顶部下拉 | 无载荷 (`ui_input.c`)，用于打开控制中心 |
-| `EVENT_UI_SWIPE_UP` | `0x0041` | **已停用**（原「从底部上滑返回」，改为 `0x0045` 横向右滑） | 编号留空不复用 |
-| `EVENT_UI_TOUCH_DOWN` | `0x0042` | 手指按下 | `ui_touch_payload_t`（屏幕坐标，`services/ui_events.h`） |
-| `EVENT_UI_TOUCH_MOVE` | `0x0043` | 手指移动 | 同上，坐标有变化才发布 |
-| `EVENT_UI_TOUCH_UP` | `0x0044` | 手指抬起 | 同上，坐标为抬起点 |
-| `EVENT_UI_SWIPE_RIGHT` | `0x0045` | 横向右滑（返回主界面） | 无载荷 (`ui_input.c`)。起点到终点横向 ≥ 100 px、纵向 ≤ 60 px |
-| `EVENT_UI_TOUCH_LONG_PRESS` | `0x0046` | 触摸长按满 2 秒 | `ui_touch_payload_t`（长按点）。每次按压只发一次，**之后不再发本次 `TOUCH_UP`** |
-| `EVENT_TIMER_COUNTDOWN_DONE` | `0x0070` | 无载荷 (`TimerService`)，倒计时归零 |
-| `EVENT_TIMER_ALARM_FIRED` | `0x0071` | `timer_alarm_event_t` (`TimerService`) |
-| `EVENT_SECURITY_PROMPT_SHOWN` | `0x0100` | 安全确认弹窗已在屏幕上 | 无载荷 (`ui_prompt.c`)，BOOT/手势据此让位给 CTAP2 |
-| `EVENT_SECURITY_PROMPT_HIDDEN` | `0x0101` | 安全确认弹窗已关闭 | 无载荷 (`ui_prompt.c`) |
-| `EVENT_NOTIFICATION_POSTED`| `0x0200` | 全局系统通知发布 | `notification_payload_t` (`NotificationService`) |
-| `EVENT_NETWORK_CONNECTED` | `0x0300` | 网络连接建立 | 无载荷 (`NetworkService`) |
+---
 
-### 解耦交互解构（以系统通知为例）
+## 🎯 Overview
 
-```text
-[NotificationService]                      [EventBus]                           [UIService]
-       |                                       |                                    |
-       |--- 1. notification_service_post() --->|                                    |
-       |    publish(EVENT_NOTIFICATION_POSTED) |--- 2. OnEvent(...) -------------->|
-       |                                       |       Render Toast                 |
+This firmware transforms the **Waveshare ESP32-S3-Touch-AMOLED-1.8** into a versatile desktop terminal with **FIDO2/CTAP2.1 passkey authentication** capabilities. Built on the **ESP-IDF framework** with **LVGL** for graphics, it features a modular, layered architecture for maximum extensibility.
+
+---
+
+## ✨ Features
+
+### 🔐 Security & Authentication
+- **FIDO2 / CTAP2.1 Passkey Authenticator**
+  - USB HID interface for seamless authentication
+  - On-screen user presence confirmation
+  - Secure key storage using eFuse
+
+### 💻 Desktop Terminal Functions
+- **Clock Home Screen** - Time display with configurable settings
+- **Application Menu** - Easy navigation between features
+- **Control Center** - Adjust brightness, volume, battery, and Bluetooth
+- **Countdown Timer** - Configurable countdown with notifications
+- **Stopwatch** - Precise time measurement
+- **Alarm Clock** - Multiple alarms with repeat settings
+- **SD Card Music Player** - MP3 playback with metadata support (M4A metadata only)
+
+### 🔧 Technical Capabilities
+- Modular layered architecture
+- Event-driven communication via EventBus
+- LVGL graphics with partial rendering optimization
+- Touch interface support
+- MicroSD card support (FAT32 & exFAT)
+- BLE connectivity
+- Battery management
+
+---
+
+## 🚀 Quick Start
+
+### Prerequisites
+
+- ESP-IDF v5.x
+- Python 3.12+
+- CMake
+- Ninja
+
+### Build & Flash
+
+```bash
+# Set up environment
+export PATH=/usr/bin:$PATH
+. $IDF_PATH/export.sh
+idf.py set-target esp32s3
+
+# Build the firmware
+idf.py build
+
+# Flash and monitor
+idf.py -p /dev/ttyACM0 flash monitor
+
+# For USB HID variant (no serial console)
+idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.hid" build
+idf.py -p /dev/ttyACM0 flash
 ```
 
-> 安全确认弹窗不在本图中：它此前由已删除的 `SecurityService` 发布 `EVENT_SECURITY_CONFIRM`
-> 触发，是一条假链路。真正的用户到场由 `main/ctap2_glue.c` 直接轮询 BOOT 键完成；
-> 屏上确认框的设计见
-> `docs/superpowers/specs/2026-10-03-amoled-security-prompt-design.md` 第 7 节。
+### Manual Flashing
+
+```bash
+# Enter download mode: long-press PWR ~6s, hold BOOT, tap PWR, release BOOT
+# Verify: lsusb | grep 303a should show 303a:1001 (download mode)
+python -m esptool --chip esp32s3 -p /dev/ttyACM0 \
+  --before no_reset --after watchdog_reset \
+  write_flash "@flash_args"
+```
+
+For detailed hardware information and pinout, see [Hardware Documentation](docs/hardware.md).
 
 ---
 
-## 3. 软件架构拓扑与层级关系
-
-系统遵循单一向下依赖管道，严禁跨层越级调用：
-
-$$\text{App Layer} \longrightarrow \text{Service Layer} \longrightarrow \text{HAL Layer} \longrightarrow \text{Driver Layer} \longrightarrow \text{Board / BSP}$$
-
-```text
-firmware/
-├── CMakeLists.txt                  # 顶层 CMake 构建脚本
-├── README.md                       # 硬件与软件架构主文档
-├── CONTRIBUTING.md                 # 开发规范指南
-├── main/                           # 系统引导与 app_main 主循环
-└── components/
-    ├── board/                      # [C/C++] BSP 板级硬件、I2C 总线初始化与低功耗控制
-    │   └── include/board_config.h  # 板级全局硬件引脚映射配置
-    ├── drivers/                    # [C] 芯片底层驱动 (axp2101, pcf85063, es8311, amoled_panel/CO5300, tca9554, touch_panel/FT3168)
-    ├── hal_layer/                  # [C] 统一外设 HAL 接口与 Driver 对接缝合
-    ├── ctap2/                      # [C] FIDO2/CTAP2.1 协议核心、CBOR 编解码、CTAPHID 传输
-    ├── mkek/                       # [C] 设备主密钥：纯策略层 + eFuse/HMAC 后端层
-    ├── event_bus/                  # [C/C++] 全局统一事件发布/订阅中心 (Pub/Sub)
-    ├── services/                   # [C++] 业务服务层 (UIService, NotificationService 等) 与界面实现 ui_prompt.c
-    ├── app_framework/              # [C++] App 纯虚基类与 AppManager 生命周期调度器
-    ├── apps/                       # [C++] 独立业务 App：home / menu / control / countdown / stopwatch / alarm / music
-    └── third_party/                # 第三方库隔离区：lvgl_adapter.c 把 LVGL 桥接到 display_hal；LVGL 本体由组件管理器拉取
-```
-
----
-
-## 4. 设备主密钥（MKEK）
-
-主密钥不落盘，由 eFuse 中一枚读保护的密钥块派生：
+## 📦 Project Structure
 
 ```
-MKEK = HMAC-SHA256(eFuse BLOCK_KEY5, "ctap2-mkek-v1")
-```
-
-**未完成预置的设备会拒绝签发凭据与签名**（`GetInfo` 仍会应答，便于诊断）。
-预置仪式与验收流程见 [`docs/mkek-provisioning.md`](docs/mkek-provisioning.md)，
-设计依据见 [`docs/superpowers/specs/2026-10-03-mkek-hardening-design.md`](docs/superpowers/specs/2026-10-03-mkek-hardening-design.md)。
-
----
-
-## 5. 开发与注释规范
-
-所有导出 C 函数及 C++ 方法均严格包含规范的简体中文 Doxygen 注释：
-
-```cpp
-/**
- * @brief 函数功能说明
- * 
- * @details
- * 传入参数：
- *   - param: [in] 入参说明
- * 做哪些处理：详细内部业务与算法逻辑步骤
- * 返回哪些值：
- *   - ESP_OK: 成功
- *   - ESP_FAIL: 失败原因说明
- */
+ESP32/
+├── CLAUDE.md              # AI assistant configuration
+├── CONTRIBUTING.md        # Contribution guidelines
+├── LICENSE                # MIT License
+├── README.md              # Project overview (this file)
+├── README_zh.md           # Chinese documentation
+├── firmware/              # Main firmware directory
+│   ├── CMakeLists.txt     # Top-level build configuration
+│   ├── partitions.csv     # Flash partition table
+│   ├── sdkconfig.defaults # Default ESP-IDF configuration
+│   ├── sdkconfig.hid      # USB HID configuration
+│   ├── main/              # System entry and CTAP2 glue code
+│   │   ├── main.cpp
+│   │   ├── ctap2_glue.c
+│   │   ├── ctap2_usb_glue.c
+│   │   └── ctap2_serial_debug.c
+│   └── components/        # All software components
+│       ├── board/         # Board Support Package (BSP)
+│       ├── drivers/       # Hardware drivers
+│       ├── hal_layer/     # Hardware Abstraction Layer
+│       ├── ctap2/         # FIDO2/CTAP2.1 protocol stack
+│       ├── mkek/          # Device master key provisioning
+│       ├── event_bus/     # Global event bus
+│       ├── services/      # Service layer
+│       ├── app_framework/ # Application framework
+│       └── apps/          # Application layer
+└── docs/                  # Technical documentation
+    ├── architecture.md    # Software architecture details
+    ├── hardware.md        # Hardware specifications & pinout
+    ├── event_bus.md       # Event bus specifications
+    ├── ui_framework.md    # UI framework & LVGL integration
+    ├── partitions.md      # Partition table explanations
+    ├── mkek-provisioning.md # Master key provisioning guide
+    └── superpowers/       # Design specifications & plans
+        ├── specs/
+        └── plans/
 ```
 
 ---
 
-## 6. UI 框架设计与 LVGL 隔离规范
+## 🏗️ Architecture
 
-### UI 访问规则
-* **业务 App 严禁** 直接 `#include "lvgl.h"` 或调用任何 `lv_*` 原生函数。
-* 所有图形操作必须通过 `UIService` 提供的抽象接口进行。
-  App 的实际绘制走 `services/ui_draw.h`：矩形（含圆角/圆）、文本（14/24/28/48 四档）、
-  以及用于逐像素动画的 RGB565 像素层。原语是保留模式的——静态内容建一次，
-  每帧只就地更新变化的值，不要每帧新建对象。
-  - `ui_service_create_app_canvas(app_name)` / `ui_service_destroy_app_canvas(canvas)` — App 画布生命周期
-  - `ui_service_show_toast(title, message, ms, pos)` — 弹出 Toast 通知条
-  - `ui_service_security_prompt_show(&p)` / `ui_service_security_prompt_dismiss()` — 安全确认弹窗（**只置标志，真正的界面创建在主任务里做，因此可从任意任务调用**）
-  - `ui_service_show_security_result(result)` — 结果反馈（`SUCCEED` / `REJECTED` / `FAILED` 三态）
-  - `ui_service_security_prompt_resolve(d)` / `ui_service_security_prompt_take_decision()` — 用户决定的共用结果槽
+The system follows a **strict layered architecture** with clear separation of concerns:
 
-> 今天唯一往这个槽里写决定的是 `main/ctap2_glue.c` 轮询 BOOT 键。
-> 触摸按钮要做的事情就是调用 `_resolve()`，不需要改弹窗本身。
-
-### LVGL 隔离分层
-```text
-[App Layer]
-    ↓ 只持有 ui_canvas_handle_t 句柄
-[UIService (services/)]      ← LVGL 的唯一调用者（ui_prompt.c 画弹窗/结果/空闲画面）
-    ↓ 调用 lvgl_adapter.h
-[third_party/lvgl_adapter]   ← LVGL 与 display_hal 桥接适配器
-    ↓ 调用 display_hal_flush()
-[HAL Layer]
-    ↓ 调用 amoled_panel_flush_area()
-[Driver Layer (AMOLED CO5300)]
+```
+App Layer → Service Layer → HAL Layer → Driver Layer → Board/BSP
 ```
 
-### LVGL 接入方式与刷新策略
-LVGL **9.6** 由 IDF 组件管理器引入（`components/services/idf_component.yml` 里的
-`lvgl/lvgl: ^9.6.0`），源码不在本仓库里 vendor。
+### Layering Rules (Strictly Enforced)
 
-刷新策略是**局部渲染 + 整屏传输**：
+1. **No cross-layer calls**: Applications cannot directly access HAL, drivers, or GPIO
+2. **Event-driven communication**: All inter-layer communication via EventBus (pub/sub model)
+3. **Dependency declaration**: Dependencies declared via `REQUIRES` in component `CMakeLists.txt`
 
-1. LVGL 按脏区域渲染进两块 40 行的 PSRAM 双缓冲（`LV_DISPLAY_RENDER_MODE_PARTIAL`）；
-2. `flush_cb` 做 `lv_draw_rgb565_swap()` 字节交换后，把该区域拼进一张整屏 PSRAM 合成缓冲；
-3. 主循环每轮只要合成缓冲被改过，就**整屏**传一次。
-
-为什么不用局部窗口传输：本面板实测对任意小窗口的刷新会出毛边锯齿，整屏窗口稳定。
-代价是每帧一次 368×448×2 = 322 KB 的传输，80 MHz QSPI 下约 14.7 ms，实测约 50 fps。
-
-**单笔 SPI 事务上限 16 KB**（`amoled_panel.c` 的 `LCD_MAX_TRANSFER_BYTES`）。ESP32-S3 的
-GPSPI DMA 读不到 PSRAM，`spi_master` 会为每笔事务先在内部 RAM 里分配一块同样大小的临时
-DMA 缓冲再拷贝；整屏一次传完要求内部 RAM 有连续的 322 KB 空闲区间。启用 BLE 后实测内部
-DMA 最大空闲块只剩 31 KB，整屏单笔传输每帧都返回 `ESP_ERR_NO_MEM`（屏幕一直黑）。16 KB
-分块后由 esp_lcd 用多笔事务完成同一次整屏刷新（CS 保持有效），临时缓冲降到 16 KB。
-
-> **字体坑**：`lv_font_conv` 默认输出压缩格式，而 `LV_USE_FONT_COMPRESSED` 默认是关的，
-> 后果是字形被静默画成空白（不报错）。生成字体一律加 `--no-compress`。
+For detailed architecture documentation, see [Architecture Guide](docs/architecture.md).
 
 ---
 
-## 7. 分区表 (partitions.csv)
+## 📖 Documentation
 
-16 MB flash，除 IDF 默认的三块之外多给两块，都是为了**出问题时还能看见发生了什么**：
+### 📚 Guides
+| Document | Description |
+|----------|-------------|
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Development guidelines and layering rules |
+| [docs/hardware.md](docs/hardware.md) | Hardware specifications, pinout, and I2C device addresses |
+| [docs/architecture.md](docs/architecture.md) | Detailed software architecture and layering |
+| [docs/event_bus.md](docs/event_bus.md) | Event bus specifications and usage patterns |
+| [docs/ui_framework.md](docs/ui_framework.md) | UI framework and LVGL integration guide |
+| [docs/partitions.md](docs/partitions.md) | Flash partition table explanations |
 
-| 分区 | 偏移 | 大小 | 用途 |
-| :--- | :--- | :--- | :--- |
-| `nvs` | `0x9000` | 24 KB | 与默认分区表同偏移，换表不丢数据 |
-| `phy_init` | `0xF000` | 4 KB | 射频校准 |
-| `factory` | `0x10000` | **4 MB** | 应用；接入 LVGL 后固件已超过 1 MB，原 1 MB 分区放不下 |
-| `ctaplog` | `0x410000` | 64 KB | 日志镜像，USB 起不来时可脱离设备读出 |
-| `coredump` | `0x420000` | 64 KB | panic 现场，事后 `idf.py coredump-info` 解调用栈 |
+### 🎯 Design Specifications
+| Document | Description |
+|----------|-------------|
+| [docs/mkek-provisioning.md](docs/mkek-provisioning.md) | Device master key provisioning guide |
+| [docs/superpowers/specs/2026-10-03-amoled-security-prompt-design.md](docs/superpowers/specs/2026-10-03-amoled-security-prompt-design.md) | Security prompt UI design |
+| [docs/superpowers/specs/2026-10-03-mkek-hardening-design.md](docs/superpowers/specs/2026-10-03-mkek-hardening-design.md) | Master key hardening design |
+| [docs/superpowers/specs/2026-11-15-desktop-terminal-apps.md](docs/superpowers/specs/2026-11-15-desktop-terminal-apps.md) | Desktop terminal application design |
+
+### 📅 Development Plans
+| Document | Description |
+|----------|-------------|
+| [docs/superpowers/plans/2026-10-03-mkek-hardening.md](docs/superpowers/plans/2026-10-03-mkek-hardening.md) | Master key hardening implementation plan |
+| [docs/superpowers/plans/2026-10-17-remove-fake-fido2-path.md](docs/superpowers/plans/2026-10-17-remove-fake-fido2-path.md) | FIDO2 path cleanup plan |
 
 ---
 
-## 8. 桌面终端功能与服务
+## 🤝 Contributing
 
-应用层由 `AppManager` 调度，前台 App 通过 `App::onEvent()` 消费触摸/按键；未消费时
-按名称约定走默认导航（`home` / `menu` / `control`），详见 `AppManager.h`。
+We welcome contributions! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for:
 
-| App（注册名） | 作用 | 依赖服务 |
-| :--- | :--- | :--- |
-| `home` | 时钟主页：RTC 时间；长按钟面 2 秒用五个滚轮设时 | `RTCService` |
-| `menu` | 按注册表自动枚举应用，两列网格切换 | `AppManager` |
-| `control` | 顶部下拉进入：亮度/音量滑条、电池百分比、蓝牙扫描与连接 | `DeviceService`、`BatteryService`、`BleService` |
-| `countdown` | 倒计时，BOOT 短按开始/暂停；长按时间 2 秒用滚轮设时长 | `TimerService` |
-| `stopwatch` | 秒表与计次，BOOT 短按开始/计次/继续 | `TimerService` |
-| `alarm` | 4 个闹钟：重复规则（每天/工作日/周末/自定义）、SD 卡自定义铃声；长按行 2 秒编辑 | `TimerService`、`MusicService` |
-| `music` | SD 卡曲库、拖动滚动列表、筛选、播放控制 | `MusicService` |
-| `ring` | 闹钟触发的整屏响铃界面，覆盖当前任何界面；**不是菜单入口** | `TimerService` |
+- 📋 Layering rules and architecture constraints
+- 🎨 Code style guidelines
+- 📝 Commit message conventions
+- 🔄 Pull request process
 
-导航总则：**BOOT 短按由前台 App 用**（开始/暂停/计次/播放暂停），**BOOT 长按
-（800 ms）在任何界面都回主界面**，**横向右滑**同样回主界面。这条逃逸路径是实机
-验证时补的：倒计时这类界面会把 BOOT 短按全部消费掉，没有它就只能重启设备。
-主页上短按 BOOT 打开应用菜单；控制中心里短按 BOOT 关闭面板。
+### Quick Contribution Guide
 
-**触摸编辑一律是长按 2 秒**：单击只用来选中/启停，不再进入编辑。时钟、倒计时、
-闹钟的设值都用 `components/apps/include/UiWidgets.h` 里的 `UiWheel`（竖直滚轮），
-音乐列表用同一文件里的 `UiScrollList`（可拖动滚动、吸附、滚动条）。两者都是用
-`ui_draw` 原语自己按帧挪位置的保留模式控件，不是 LVGL 控件。
+1. Fork the repository
+2. Create a feature branch (`git checkout -b feature/amazing-feature`)
+3. Follow the [layering rules](#-architecture)
+4. Test your changes thoroughly
+5. Submit a pull request
 
-`ring` 由 `AppManager` 订阅 `EVENT_TIMER_ALARM_FIRED` 后强制切换进来，关闭时
-（Dismiss / 短按 BOOT）切回响铃前所在界面。响铃期间 BOOT 长按被忽略——否则
-铃声还在响、界面已经被送回主页，用户既看不到也关不掉。
+---
 
-几个必须知道的实现约定：
+## 📜 License
 
-- **计时状态在服务里，不在 App 里**：`AppManager::switchToApp()` 会销毁旧 App，
-  所以倒计时/秒表/闹钟必须由 `TimerService` 持有，切界面不停表。
-- **音频通路走租约**：音乐播放器与闹钟响铃共用 ES8311。两边都必须
-  `audio_hal_acquire(owner, rate)` / `audio_hal_release(owner)`，最后一个使用方
-  归还时才真正关闭 codec。闹钟触发时 `MusicService` 订阅
-  `EVENT_TIMER_ALARM_FIRED` 主动停播并归还租约，让铃声能拿到通路（关闭闹钟后
-  **不会**自动恢复音乐）；自定义铃声打不开时回退到内置方波。
-- **蓝牙是 BLE central**：`BleService` 经 `ble_hal` 驱动 NimBLE，只做扫描、
-  连接与断开（不做外设/广播）。控制中心里的「Bluetooth」行进入全屏页；
-  BLE 初始化失败只降级为 `Off`，不影响开机。
-  `CONFIG_BT_NIMBLE_EXT_ADV=y` 与 `CONFIG_BT_NIMBLE_TRANSPORT_EVT_SIZE=257`
-  必须成对出现：前者让主机收到 LE 扩展广播（只发扩展广播的新设备否则永远
-  扫不到），后者的 Kconfig 默认值只对该符号从未被写过时生效——旧的 `sdkconfig`
-  里它已经被固化成 70，扫到扩展广播时 NimBLE 会打印 HCI 缓冲超限并复位主机。
-- **音量只有一个真相源**：硬件。持久化归控制中心 App（键 `volume`），
-  `MusicService` 只下发不落盘；开机由 `services_init_all()` 这个装配点读回并注入，
-  所以不必打开一次控制中心才生效。
-- **MP3 时长优先取 VBR 头里的帧数**：`Xing` / `Info` / `VBRI` 头记录了精确的
-  总帧数，按每帧采样数换算即可；没有 VBR 头才退回 ID3 的 `TLEN`，再退回
-  「文件大小 ÷ 首帧码率」。最后这条只对 CBR 成立——VBR 文件的第一个帧就是
-  Xing 头帧，它声明的码率往往是最低档（32 kbps），直接拿来估算会把 4 分 39 秒
-  算成 20 分 29 秒。
-- **SD 卡不是必需品**：未插卡时 `MusicService` 初始化仍返回成功，界面显示
-  `"No SD card"`，其它功能不受影响。
-- **SD 卡支持 FAT32 与 exFAT**：项目复制了 ESP-IDF 的 `fatfs` 组件到
-  `components/fatfs/` 并打开 `FF_FS_EXFAT`（上游固定为 0，且无 Kconfig 开关）。
-  出厂 64 GB 以上的卡普遍是 exFAT，不开启时挂载返回 `FR_NO_FILESYSTEM(13)`。
-  文件名编码设为 UTF-8，否则中文目录名会变成 `?` 而无法扫描。为什么整份复制、
-  如何随 IDF 升级、许可与专利注意事项见 `components/fatfs/README.md`。
+This project is licensed under the **MIT License** - see the [LICENSE](LICENSE) file for details.
+
+---
+
+## 📞 Contact
+
+For questions, issues, or feature requests:
+- Open a [GitHub Issue](https://github.com/DylanBolin42/ESP32/issues)
+- Check existing discussions
+
+---
+
+*Built with ❤️ using [ESP-IDF](https://docs.espressif.com/projects/esp-idf/) and [LVGL](https://lvgl.io/)*
