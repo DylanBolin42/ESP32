@@ -259,9 +259,18 @@ DMA 最大空闲块只剩 31 KB，整屏单笔传输每帧都返回 `ESP_ERR_NO_
 - **蓝牙是 BLE central**：`BleService` 经 `ble_hal` 驱动 NimBLE，只做扫描、
   连接与断开（不做外设/广播）。控制中心里的「Bluetooth」行进入全屏页；
   BLE 初始化失败只降级为 `Off`，不影响开机。
+  `CONFIG_BT_NIMBLE_EXT_ADV=y` 与 `CONFIG_BT_NIMBLE_TRANSPORT_EVT_SIZE=257`
+  必须成对出现：前者让主机收到 LE 扩展广播（只发扩展广播的新设备否则永远
+  扫不到），后者的 Kconfig 默认值只对该符号从未被写过时生效——旧的 `sdkconfig`
+  里它已经被固化成 70，扫到扩展广播时 NimBLE 会打印 HCI 缓冲超限并复位主机。
 - **音量只有一个真相源**：硬件。持久化归控制中心 App（键 `volume`），
   `MusicService` 只下发不落盘；开机由 `services_init_all()` 这个装配点读回并注入，
   所以不必打开一次控制中心才生效。
+- **MP3 时长优先取 VBR 头里的帧数**：`Xing` / `Info` / `VBRI` 头记录了精确的
+  总帧数，按每帧采样数换算即可；没有 VBR 头才退回 ID3 的 `TLEN`，再退回
+  「文件大小 ÷ 首帧码率」。最后这条只对 CBR 成立——VBR 文件的第一个帧就是
+  Xing 头帧，它声明的码率往往是最低档（32 kbps），直接拿来估算会把 4 分 39 秒
+  算成 20 分 29 秒。
 - **SD 卡不是必需品**：未插卡时 `MusicService` 初始化仍返回成功，界面显示
   `"No SD card"`，其它功能不受影响。
 - **SD 卡支持 FAT32 与 exFAT**：项目复制了 ESP-IDF 的 `fatfs` 组件到
