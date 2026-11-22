@@ -651,13 +651,16 @@ static bool parse_mp3_frame_header(const uint8_t *p, uint32_t *bitrate_kbps,
  *   - start: [in] 音频数据起点
  *   - file_size: [in] 文件字节数
  *   - bitrate_kbps: [out] 首个帧的码率
- * 做哪些处理：最多扫描 8 KB，跳过标签之间的填充字节。
+ *   - sample_rate: [out] 首个帧的采样率（Hz）
+ *   - frame_off: [out] 首个帧的文件偏移（用于读 Xing/VBRI 头）
+ * 做哪些处理：最多扫描 4 KB，跳过标签之间的填充字节。
  * 返回哪些值：
  *   - true: 找到
  *   - false: 没找到
  */
 static bool find_first_mp3_frame(FILE *f, long start, long file_size,
-                                 uint32_t *bitrate_kbps)
+                                 uint32_t *bitrate_kbps, uint32_t *sample_rate,
+                                 long *frame_off)
 {
     if (start < 0 || start >= file_size) {
         return false;
@@ -679,10 +682,78 @@ static bool find_first_mp3_frame(FILE *f, long start, long file_size,
     for (size_t i = 0; i + 4 <= got; i++) {
         uint32_t srate = 0;
         if (parse_mp3_frame_header(s_scan_io + i, bitrate_kbps, &srate)) {
+            if (sample_rate != NULL) {
+                *sample_rate = srate;
+            }
+            if (frame_off != NULL) {
+                *frame_off = start + (long)i;
+            }
             return true;
         }
     }
     return false;
+}
+
+/**
+ * @brief 从 Xing/Info/VBRI 头取精确时长
+ *
+ * @details
+ * 传入参数：
+ *   - f: [in] 已打开的文件
+ *   - frame_off: [in] 第一个 MP3 帧（通常就是 Xing/Info 帧）的文件偏移
+ *   - sample_rate: [in] 该帧的采样率（Hz）
+ *   - duration_ms: [out] 解析出的时长（毫秒）
+ * 做哪些处理：
+ *   1. 按 MPEG 版本与声道模式跳过帧头后的边信息，定位 Xing/Info 标签；
+ *   2. flags 含 FRAMES 位时读帧数，按每帧采样数换算成毫秒；
+ *   3. 没有 Xing 时按固定偏移 36 上的 VBRI 头取帧数。
+ * 返回哪些值：
+ *   - true: 拿到帧数并算出时长
+ *   - false: 没有 VBR 头，或帧数字段不可用（调用方退回码率估算）
+ */
+static bool mp3_duration_from_vbr_header(FILE *f, long frame_off,
+                                         uint32_t sample_rate,
+                                         uint32_t *duration_ms)
+{
+    uint8_t h[64];
+    if (fseek(f, frame_off, SEEK_SET) != 0 ||
+        fread(h, 1, sizeof(h), f) != sizeof(h)) {
+        return false;
+    }
+
+    /* 帧头之后是边信息，长度由版本和声道模式决定：MPEG1 单声道 17 字节、
+     * 立体声 32 字节；MPEG2/2.5 分别是 9 与 17 字节。Xing/Info 紧随其后。 */
+    int version = (h[1] >> 3) & 0x03;   /* 3=MPEG1, 2=MPEG2, 0=MPEG2.5 */
+    bool mono = ((h[3] >> 6) & 0x03) == 3;
+    size_t side_info = (version == 3) ? (mono ? 17u : 32u) : (mono ? 9u : 17u);
+    size_t tag_off = 4 + side_info;
+    if (tag_off + 12 > sizeof(h)) {
+        return false;
+    }
+
+    uint32_t frames = 0;
+    if (memcmp(h + tag_off, "Xing", 4) == 0 || memcmp(h + tag_off, "Info", 4) == 0) {
+        uint32_t flags = be32(h + tag_off + 4);
+        if ((flags & 0x00000001u) == 0) {
+            return false;
+        }
+        frames = be32(h + tag_off + 8);
+    } else if (memcmp(h + 36, "VBRI", 4) == 0) {
+        frames = be32(h + 36 + 14);
+    } else {
+        return false;
+    }
+
+    if (frames == 0 || sample_rate == 0) {
+        return false;
+    }
+    uint32_t samples_per_frame = (version == 3) ? 1152u : 576u;
+    uint64_t ms = (uint64_t)frames * samples_per_frame * 1000u / sample_rate;
+    if (ms == 0 || ms > 0xFFFFFFFFull) {
+        return false;
+    }
+    *duration_ms = (uint32_t)ms;
+    return true;
 }
 
 /**
@@ -694,8 +765,9 @@ static bool find_first_mp3_frame(FILE *f, long start, long file_size,
  *   - file_size: [in] 文件字节数
  *   - track: [in,out] 记录（path/folder/format 已填好）
  *   - name: [in] 文件名，用于标题兜底
- * 做哪些处理：ID3v2 → ID3v1 → 文件名；时长优先用 TLEN，否则按首个帧的
- *            码率与音频数据字节数估算。缺字段的艺术家/专辑填 Unknown。
+ * 做哪些处理：ID3v2 → ID3v1 → 文件名；时长优先用 Xing/Info/VBRI 头里的
+ *            帧数，其次 ID3 的 TLEN，否则按首个帧的码率与音频数据字节数估算。
+ *            缺字段的艺术家/专辑填 Unknown。
  * 返回哪些值：无
  */
 static void scan_mp3_file(FILE *f, long file_size, music_track_t *track,
@@ -715,19 +787,28 @@ static void scan_mp3_file(FILE *f, long file_size, music_track_t *track,
         copy_text(track->album, sizeof(track->album), "Unknown Album");
     }
 
-    if (!has_tlen || track->duration_ms == 0) {
-        uint32_t bitrate = 0;
-        if (find_first_mp3_frame(f, audio_start, file_size, &bitrate)) {
-            long audio_bytes = file_size - audio_start;
-            if (has_v1) {
-                audio_bytes -= 128;
-            }
-            if (audio_bytes > 0 && bitrate > 0) {
-                /* 码率单位是 kbps：字节数 × 8 / kbps 正好得到毫秒。 */
-                uint64_t ms = (uint64_t)audio_bytes * 8u / (uint64_t)bitrate;
-                if (ms > 0 && ms <= 0xFFFFFFFFull) {
-                    track->duration_ms = (uint32_t)ms;
-                }
+    uint32_t bitrate = 0;
+    uint32_t sample_rate = 0;
+    long frame_off = -1;
+    bool has_frame = find_first_mp3_frame(f, audio_start, file_size, &bitrate,
+                                          &sample_rate, &frame_off);
+    uint32_t vbr_ms = 0;
+    if (has_frame &&
+        mp3_duration_from_vbr_header(f, frame_off, sample_rate, &vbr_ms)) {
+        /* Xing/Info/VBRI 头里的帧数是精确值，优先于 ID3 的 TLEN：TLEN 常缺失，
+         * 而且 VBR 文件的第一个帧就是 Xing 头帧，它声明的码率往往是最低档
+         * （如 32 kbps），拿它当整首的平均码率会把时长放大好几倍。 */
+        track->duration_ms = vbr_ms;
+    } else if (track->duration_ms == 0) {
+        long audio_bytes = file_size - audio_start;
+        if (has_v1) {
+            audio_bytes -= 128;
+        }
+        if (has_frame && audio_bytes > 0 && bitrate > 0) {
+            /* 码率单位是 kbps：字节数 × 8 / kbps 正好得到毫秒。 */
+            uint64_t ms = (uint64_t)audio_bytes * 8u / (uint64_t)bitrate;
+            if (ms > 0 && ms <= 0xFFFFFFFFull) {
+                track->duration_ms = (uint32_t)ms;
             }
         }
     }
@@ -1190,13 +1271,22 @@ static void index_file(const char *path, const char *dir, const char *name,
     }
 
     lock_state();
+    bool added = false;
+    uint16_t indexed = 0;
     if (s_track_count < MUSIC_MAX_TRACKS) {
         s_tracks[s_track_count++] = track;
+        indexed = s_track_count;
+        added = true;
     } else if (s_index_overflow_logged < 2) {
         s_index_overflow_logged++;
         ESP_LOGW(TAG, "曲目数超过上限 %d，多余文件不会进入索引", MUSIC_MAX_TRACKS);
     }
     unlock_state();
+
+    /* 日志放在锁外：串口输出慢，不能占着状态锁。 */
+    if (added && (indexed % 50) == 0) {
+        ESP_LOGI(TAG, "扫描进度：已索引 %u 条", (unsigned)indexed);
+    }
 }
 
 /**
@@ -1317,6 +1407,8 @@ static void run_scan(void)
     s_group_overflow_logged = 0;
     s_scan_error[0] = '\0';
     unlock_state();
+
+    ESP_LOGI(TAG, "开始扫描 SD 卡：%s", root);
 
     esp_err_t err = scan_directory(root, 0);
 
