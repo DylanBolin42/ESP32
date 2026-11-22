@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_timer.h"
 
 static const char *TAG = "UI_WIDGETS";
 
@@ -23,6 +24,12 @@ namespace Apps {
 static constexpr float kWheelSnapFactor = 0.35f;
 /** 小于这个距离就直接到位，避免永远差一点点地抖 */
 static constexpr float kWheelSnapEpsilon = 0.02f;
+/** 松手后按最后速度继续滑行的时长（秒）。0.12 s 约等于再滑两三格。 */
+static constexpr float kWheelInertiaSeconds = 0.12f;
+/** 速度估计上限（项/秒），防止一次快速甩动飞出去十几格 */
+static constexpr float kWheelMaxVelocity = 40.0f;
+/** 最后一次采样距松手超过这个时间就认为手指已经停住，不再有惯性 */
+static constexpr int64_t kWheelIdleCutoffUs = 80 * 1000;
 
 int UiWheel::normalize(int index) const {
     const int count = m_cfg.item_count;
@@ -51,6 +58,8 @@ esp_err_t UiWheel::create(ui_canvas_handle_t canvas, const Config &cfg, int init
     m_canvas = canvas;
     m_cfg = cfg;
     m_dragging = false;
+    m_velocity = 0.0f;
+    m_last_move_us = 0;
     m_dirty = true;
 
     const int32_t band_y = cfg.y + (cfg.h - cfg.row_h) / 2;
@@ -130,6 +139,8 @@ void UiWheel::on_touch_down(int32_t x, int32_t y) {
     m_drag_start_y = y;
     m_drag_start_pos = m_pos;
     m_target = m_pos;
+    m_velocity = 0.0f;
+    m_last_move_us = esp_timer_get_time();
 }
 
 void UiWheel::on_touch_move(int32_t x, int32_t y) {
@@ -148,8 +159,27 @@ void UiWheel::on_touch_move(int32_t x, int32_t y) {
             pos = max_pos;
         }
     }
+
+    /* 估计拖动速度，供松手后的惯性使用。 */
+    const int64_t now_us = esp_timer_get_time();
+    const int64_t dt_us = now_us - m_last_move_us;
+    if (dt_us > 0) {
+        float inst = (pos - m_pos) / ((float)dt_us / 1000000.0f);
+        if (inst > kWheelMaxVelocity) {
+            inst = kWheelMaxVelocity;
+        } else if (inst < -kWheelMaxVelocity) {
+            inst = -kWheelMaxVelocity;
+        }
+        /* 轻度平滑，避免单个抖动样本主导。 */
+        m_velocity = m_velocity * 0.5f + inst * 0.5f;
+    }
+    m_last_move_us = now_us;
+
     if (pos != m_pos) {
         m_pos = pos;
+        /* 动画目标必须跟着走，否则 update() 会把 m_pos 拉回按下时的位置——
+           这正是"滚轮抽搐、一次只滚一格"的根因。 */
+        m_target = pos;
         m_dirty = true;
     }
 }
@@ -159,14 +189,35 @@ void UiWheel::on_touch_up() {
         return;
     }
     m_dragging = false;
-    m_target = (float)normalize((int)lroundf(m_pos));
+
+    /* 手指停住后再松手，不应继续滑行。 */
+    float velocity = 0.0f;
+    if ((esp_timer_get_time() - m_last_move_us) <= kWheelIdleCutoffUs) {
+        velocity = m_velocity;
+    }
+    m_velocity = 0.0f;
+
+    float projected = m_pos + velocity * kWheelInertiaSeconds;
+    if (!m_cfg.wrap) {
+        if (projected < 0.0f) {
+            projected = 0.0f;
+        }
+        const float max_pos = (float)(m_cfg.item_count - 1);
+        if (projected > max_pos) {
+            projected = max_pos;
+        }
+    }
+
+    m_target = (float)normalize((int)lroundf(projected));
     m_dirty = true;
 }
 
 bool UiWheel::update() {
     bool changed = false;
 
-    if (m_target != m_pos) {
+    /* 拖动期间由 on_touch_move() 直接决定位置；这里只负责松手后的
+       惯性/吸附动画。两条路径同时改 m_pos 会互相打架。 */
+    if (!m_dragging && m_target != m_pos) {
         const float diff = m_target - m_pos;
         const float step = diff * kWheelSnapFactor;
         if (fabsf(diff) < kWheelSnapEpsilon) {

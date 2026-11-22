@@ -118,14 +118,16 @@ public:
     /** @brief 手指移动；未处于拖动中时忽略 */
     void on_touch_move(int32_t x, int32_t y);
 
-    /** @brief 手指抬起：吸附到最近的一整项 */
+    /** @brief 手指抬起：带惯性滑动后吸附到最近的一整项 */
     void on_touch_up();
 
     /**
      * @brief 每帧推进吸附动画并重排可见行
      *
      * @details 传入参数：无
-     * 做哪些处理：位置有变化时挪动文字并换字；正在吸附时向目标推进。
+     * 做哪些处理：位置有变化时挪动文字并换字；松手后向目标推进。
+     *            **拖动期间不推进动画**：否则动画会把手指刚设置的位置拉回
+     *            上一帧的目标，表现为滚轮抽搐、一次只能滚一格。
      * 返回哪些值：
      *   - true: 本帧位置或文本有变化（界面已被改动）
      *   - false: 静止且无变化
@@ -148,6 +150,8 @@ private:
     bool               m_dragging{false};
     int32_t            m_drag_start_y{0};
     float              m_drag_start_pos{0.0f};
+    int64_t            m_last_move_us{0};/**< 最近一次拖动采样时刻（惯性用） */
+    float              m_velocity{0.0f}; /**< 拖动速度，单位：项/秒 */
     bool               m_dirty{true};
 };
 
