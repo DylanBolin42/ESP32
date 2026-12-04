@@ -7,6 +7,7 @@
 #define AMOLED_PANEL_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -85,6 +86,24 @@ esp_err_t amoled_panel_fill(uint16_t color);
  *   - 其它: 命令发送失败的错误码
  */
 esp_err_t amoled_panel_set_brightness(uint8_t brightness);
+
+/**
+ * @brief 打开或关闭 AMOLED 面板显示
+ *
+ * @details
+ * 传入参数：
+ *   - on: [in] true 唤醒面板，false 让面板进入睡眠
+ * 做哪些处理：
+ *   - false：亮度归 0 → 发 0x28（display off）→ 发 0x10（sleep in）。
+ *     不切 DCDC1，触摸控制器与扩展器继续供电，否则深睡唤醒源也会断电。
+ *   - true：发 0x11（sleep out）→ 等待 120 ms → 发 0x29（display on）→
+ *     恢复进入熄屏前的亮度。
+ * 返回哪些值：
+ *   - ESP_OK: 命令发送成功
+ *   - ESP_ERR_INVALID_STATE: 面板尚未初始化
+ *   - 其它: 面板 IO 返回的错误码
+ */
+esp_err_t amoled_panel_set_power(bool on);
 
 #ifdef __cplusplus
 }

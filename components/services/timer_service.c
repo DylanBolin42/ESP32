@@ -210,6 +210,10 @@ static void publish_countdown_done(void) {
     }
 }
 
+static void publish_power_hold(power_hold_source_t source, bool hold);
+static bool timer_state_holds(timer_run_state_t state);
+static bool any_alarm_enabled(void);
+
 /**
  * @brief 发布状态变更事件
  *
@@ -232,6 +236,60 @@ static void publish_state_change(timer_change_source_t source, uint8_t state, ui
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "发布状态变更事件失败: %s", esp_err_to_name(err));
     }
+
+    /* 计时任务在跑时深睡会把它停掉；闹钟启用时深睡会错过响铃。 */
+    switch (source) {
+    case TIMER_CHANGE_COUNTDOWN:
+        publish_power_hold(POWER_HOLD_TIMER_COUNTDOWN,
+                           timer_state_holds((timer_run_state_t)state));
+        break;
+    case TIMER_CHANGE_STOPWATCH:
+        publish_power_hold(POWER_HOLD_TIMER_STOPWATCH,
+                           timer_state_holds((timer_run_state_t)state));
+        break;
+    case TIMER_CHANGE_ALARM:
+        publish_power_hold(POWER_HOLD_TIMER_ALARM, any_alarm_enabled());
+        break;
+    default:
+        break;
+    }
+}
+
+/**
+ * @brief 通知 PowerService 是否允许深睡
+ *
+ * @details
+ * 传入参数：
+ *   - source: [in] 暂缓来源（闹钟启用 / 倒计时 / 秒表）
+ *   - hold: [in] true 表示有计时任务在跑，暂缓深睡
+ * 做哪些处理：发布 EVENT_POWER_HOLD。失败只告警——最坏结果是深睡提前发生，
+ *            不会影响计时功能本身。
+ * 返回哪些值：无
+ */
+static void publish_power_hold(power_hold_source_t source, bool hold) {
+    power_hold_event_t payload;
+    payload.source = (uint8_t)source;
+    payload.hold   = hold;
+    esp_err_t err = event_bus_publish(EVENT_POWER_HOLD, TIMER_SENDER_ID,
+                                      &payload, sizeof(payload));
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "发布深睡暂缓事件失败: %s", esp_err_to_name(err));
+    }
+}
+
+/** 计时状态是否意味着"还有事没做完"：运行中或暂停都算。 */
+static bool timer_state_holds(timer_run_state_t state) {
+    return state == TIMER_RUN_STATE_RUNNING || state == TIMER_RUN_STATE_PAUSED;
+}
+
+/** 是否至少有一个闹钟启用；启用中的闹钟会因深睡而错过。 */
+static bool any_alarm_enabled(void) {
+    for (size_t i = 0; i < TIMER_SERVICE_ALARM_COUNT; i++) {
+        if (s_alarms[i].enabled) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -1620,6 +1678,10 @@ esp_err_t timer_service_init(void) {
         ESP_LOGE(TAG, "周期任务创建失败，倒计时/秒表/闹钟不可用");
         return ESP_FAIL;
     }
+
+    /* 把启动时从 NVS 读到的闹钟状态告诉 PowerService：有闹钟启用就不深睡。
+       倒计时/秒表此时必为空闲，不必发布。 */
+    publish_power_hold(POWER_HOLD_TIMER_ALARM, any_alarm_enabled());
 
     ESP_LOGI(TAG, "计时服务已就绪（倒计时 %u 秒，%u 个闹钟，自定义铃声%s）",
              (unsigned)COUNTDOWN_DEFAULT_SEC, (unsigned)TIMER_SERVICE_ALARM_COUNT,

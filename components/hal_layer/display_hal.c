@@ -25,3 +25,7 @@ esp_err_t display_hal_fill(uint16_t color) {
 esp_err_t display_hal_set_brightness(uint8_t level) {
     return amoled_panel_set_brightness(level);
 }
+
+esp_err_t display_hal_set_power(bool on) {
+    return amoled_panel_set_power(on);
+}

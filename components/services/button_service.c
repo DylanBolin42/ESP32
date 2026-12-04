@@ -43,6 +43,7 @@ static uint32_t s_press_ms;       /**< 稳定按下开始的时刻 */
 static bool     s_long_fired;     /**< 本次按压的长按事件是否已发过 */
 static bool     s_swallow_press;  /**< 本次按压已被弹窗流程消费，不再派发 */
 static volatile bool s_prompt_active; /**< 安全弹窗是否在屏幕上（由事件总线更新） */
+static volatile bool s_display_on = true; /**< 显示输出是否点亮（由电源事件维护） */
 
 /**
  * @brief 跟踪安全弹窗的显示状态
@@ -62,6 +63,21 @@ static void on_security_prompt_event(const event_message_t *event_msg, void *use
     } else if (event_msg->event_id == EVENT_SECURITY_PROMPT_HIDDEN) {
         s_prompt_active = false;
     }
+}
+
+/**
+ * @brief 跟踪显示输出开/关状态
+ *
+ * @details
+ * 传入参数：
+ *   - event_msg: [in] 事件（只关心 POWER_SCREEN_OFF / ON）
+ *   - user_ctx: [in] 未使用
+ * 做哪些处理：熄屏期间到来的按下只用于唤醒屏幕，不派发给 App。
+ * 返回哪些值：无
+ */
+static void on_power_screen_event(const event_message_t *event_msg, void *user_ctx) {
+    (void)user_ctx;
+    s_display_on = (event_msg->event_id == EVENT_POWER_SCREEN_ON);
 }
 
 /**
@@ -113,6 +129,10 @@ esp_err_t button_service_init(void) {
         event_bus_subscribe(EVENT_SECURITY_PROMPT_HIDDEN, on_security_prompt_event, NULL) != ESP_OK) {
         ESP_LOGW(TAG, "订阅安全弹窗事件失败，BOOT 路由可能不精确");
     }
+    if (event_bus_subscribe(EVENT_POWER_SCREEN_OFF, on_power_screen_event, NULL) != ESP_OK ||
+        event_bus_subscribe(EVENT_POWER_SCREEN_ON, on_power_screen_event, NULL) != ESP_OK) {
+        ESP_LOGW(TAG, "订阅电源事件失败，熄屏时的 BOOT 唤醒可能不可用");
+    }
 
     ESP_LOGI(TAG, "BOOT 按键服务已初始化（初始电平：%s）",
              s_raw_last ? "按住" : "松开");
@@ -126,6 +146,7 @@ void button_service_poll(void) {
 
     const uint32_t now = now_ms();
     const bool raw = button_hal_is_pressed(BUTTON_BOOT);
+    const bool display_on = s_display_on;
     const bool prompt_active = s_prompt_active;
 
     /* 原始电平变化：重新开始计去抖时间。 */
@@ -142,16 +163,24 @@ void button_service_poll(void) {
             /* 按下沿 */
             s_press_ms   = now;
             s_long_fired = false;
-            if (prompt_active) {
-                /* 这次按压归 CTAP2；整次按压都不再派发。 */
+            if (prompt_active || !display_on) {
+                /* 弹窗期间归 CTAP2；熄屏期间这次按压只用于唤醒屏幕。
+                   整次按压（含松开与长按）都不再派发给 App。 */
                 s_swallow_press = true;
+                if (!display_on) {
+                    esp_err_t err = event_bus_publish(EVENT_POWER_WAKE_REQUEST,
+                                                      BUTTON_SENDER_ID, NULL, 0);
+                    if (err != ESP_OK) {
+                        ESP_LOGW(TAG, "发布唤醒请求失败: %s", esp_err_to_name(err));
+                    }
+                }
             } else {
                 s_swallow_press = false;
                 publish_boot_event(EVENT_KEY_BOOT_DOWN, "DOWN");
             }
         } else {
             /* 松开沿 */
-            if (!s_swallow_press && !prompt_active) {
+            if (!s_swallow_press && !prompt_active && display_on) {
                 publish_boot_event(EVENT_KEY_BOOT_UP, "UP");
             }
             s_swallow_press = false;
@@ -161,7 +190,7 @@ void button_service_poll(void) {
     /* 长按：每次按压只发一次。 */
     if (s_stable && !s_long_fired && (now - s_press_ms) >= BUTTON_LONG_HOLD_MS) {
         s_long_fired = true;
-        if (!s_swallow_press && !prompt_active) {
+        if (!s_swallow_press && !prompt_active && display_on) {
             publish_boot_event(EVENT_KEY_BOOT_LONG, "LONG");
         }
     }

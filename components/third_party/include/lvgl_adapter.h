@@ -10,6 +10,7 @@
 #define LVGL_ADAPTER_H
 
 #include "esp_err.h"
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -39,6 +40,29 @@ esp_err_t lvgl_adapter_init(void);
  * 返回哪些值：无
  */
 void lvgl_adapter_tick(void);
+
+/**
+ * @brief 屏蔽或恢复触摸输入
+ *
+ * @details
+ * 传入参数：
+ *   - suppress: [in] true 表示下一次触摸只用于唤醒，不传给 LVGL
+ * 做哪些处理：置内部标志。屏蔽期间触摸一律报告为“松开”；等物理触摸
+ *             真正释放后自动解除屏蔽，避免唤醒手指一直按住界面。
+ * 返回哪些值：无
+ */
+void lvgl_adapter_suppress_input(bool suppress);
+
+/**
+ * @brief 请求下一帧重新发送整屏缓冲
+ *
+ * @details
+ * 传入参数：无
+ * 做哪些处理：把整屏合成缓冲标记为脏。面板 sleep-in 后显存内容可能丢失，
+ *             唤醒时必须把最后一帧重新推一次，否则会停在黑屏。
+ * 返回哪些值：无
+ */
+void lvgl_adapter_request_full_refresh(void);
 
 #ifdef __cplusplus
 }

@@ -63,6 +63,12 @@
 | `EVENT_UI_TOUCH_UP` | `0x0044` | 手指抬起 | 同上，坐标为抬起点 |
 | `EVENT_UI_SWIPE_RIGHT` | `0x0045` | 横向右滑（返回主界面） | 无载荷 (`ui_input.c`)。起点到终点横向 ≥ 100 px、纵向 ≤ 60 px |
 | `EVENT_UI_TOUCH_LONG_PRESS` | `0x0046` | 触摸长按满 2 秒 | `ui_touch_payload_t`（长按点）。每次按压只发一次，**之后不再发本次 `TOUCH_UP`** |
+| `EVENT_UI_IDLE` | `0x0050` | 提示/结果屏全部消失，可开始熄屏计时 | 无载荷 (`ui_prompt.c`) |
+| `EVENT_UI_ACTIVITY` | `0x0051` | 出现提示/结果屏或有新请求，禁止熄屏 | 无载荷 (`ui_prompt.c`) |
+| `EVENT_POWER_SCREEN_OFF` | `0x0052` | 显示输出已关闭，渲染应暂停 | 无载荷 (`PowerService`) |
+| `EVENT_POWER_SCREEN_ON` | `0x0053` | 显示输出已点亮 | `bool`：是否吞掉本次唤醒输入 (`PowerService`) |
+| `EVENT_POWER_WAKE_REQUEST` | `0x0054` | 熄屏期间发生触摸/按键，请求点亮屏幕 | 无载荷。由 `ui_input.c` / `button_service.c` 发布，它们同时吞掉这次输入 |
+| `EVENT_POWER_HOLD` | `0x0055` | 某功能要求暂缓深睡（闹钟已启用、倒计时运行、音乐播放） | `power_hold_event_t`（`event_bus.h`） |
 | `EVENT_TIMER_COUNTDOWN_DONE` | `0x0070` | 无载荷 (`TimerService`)，倒计时归零 |
 | `EVENT_TIMER_ALARM_FIRED` | `0x0071` | `timer_alarm_event_t` (`TimerService`) |
 | `EVENT_SECURITY_PROMPT_SHOWN` | `0x0100` | 安全确认弹窗已在屏幕上 | 无载荷 (`ui_prompt.c`)，BOOT/手势据此让位给 CTAP2 |
@@ -278,3 +284,39 @@ DMA 最大空闲块只剩 31 KB，整屏单笔传输每帧都返回 `ESP_ERR_NO_
   出厂 64 GB 以上的卡普遍是 exFAT，不开启时挂载返回 `FR_NO_FILESYSTEM(13)`。
   文件名编码设为 UTF-8，否则中文目录名会变成 `?` 而无法扫描。为什么整份复制、
   如何随 IDF 升级、许可与专利注意事项见 `components/fatfs/README.md`。
+---
+
+## 9. 电源管理：自动熄屏与深睡
+
+策略由 `components/services/PowerService.c` 统一决策，HAL 接缝在
+`components/hal_layer/power_hal.c`，真正的深睡入口是
+`components/board/board.c::board_sleep()`。
+
+- **空闲熄屏**：任何界面（时钟主页、菜单、控制中心等）在无触摸/按键操作
+  默认 30 秒（`CONFIG_POWER_SCREEN_OFF_TIMEOUT_S`）后熄屏。安全提示屏、
+  结果屏与闹钟响铃界面期间永不熄屏。
+- **深睡**：插着 USB 时只熄屏。拔线后，熄屏满 5 分钟
+  （`CONFIG_POWER_DEEP_SLEEP_DELAY_S`）且 PMIC 确认 VBUS 不在，才进入深睡。
+  **有闹钟启用、倒计时/秒表运行或音乐正在播放时不会深睡**——深睡会停掉这些
+  功能，它们通过 `EVENT_POWER_HOLD` 明确要求暂缓。
+- **唤醒源**：触摸 INT（GPIO21）与 BOOT 键（GPIO0），
+  `esp_sleep_enable_ext1_wakeup(..., ESP_EXT1_WAKEUP_ANY_LOW)`。
+  AXP2101 的 IRQ 未接入 GPIO，因此**插回 USB 不会唤醒深睡**。
+- **唤醒输入**：点亮屏幕的那一次触摸/按键只用于唤醒，不传给 LVGL、手势识别或 App；
+  主机发来的 CTAP2 提示请求会点亮屏幕，但不吞触摸。
+- **唤醒路径**：熄屏时 `ui_input.c` / `button_service.c` 仍照常轮询，发现触摸/
+  按键后发布 `EVENT_POWER_WAKE_REQUEST`，并吞掉这次输入直到松开。
+- **可观测性**：`board_init()` 会打印 RTC 内存里的深睡唤醒计数，以及本次是
+  GPIO21（触摸）还是 GPIO0（BOOT）唤醒；`PowerService` 每 30 秒打印一次运行
+  诊断（RTC 唤醒累计 + NVS 深睡尝试次数）。拔线、拔线后熄屏、深睡尝试三个阶段
+  计数写入 NVS（命名空间 `powerdiag`），USB 复位清掉 RTC 内存后仍能查。
+  未接电流表时，这是验证深睡是否发生的依据。
+
+硬约束：
+
+- `DCDC1` 输出 `VCC3V3`，同时供给 ESP32、TCA9554、触摸与显示模块。
+  代码层硬禁止关闭该轨；关掉等于整板断电，而本板没有 RESET 键。
+- PMIC 探测或状态读取失败时降级：熄屏照常工作，**自动深睡禁用**，
+  绝不在未知电源状态下睡过去。
+- 熄屏与深睡都不切 `DCDC1`，否则触摸控制器断电，深睡就没有唤醒源了。
+- 未启用 `CONFIG_PM_ENABLE` / DFS。AMOLED 是主要耗电项，CPU 调频留作后续独立评估。

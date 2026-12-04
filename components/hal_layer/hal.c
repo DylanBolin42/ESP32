@@ -67,6 +67,11 @@ esp_err_t hal_init_all(void) {
         ESP_LOGW(TAG, "蓝牙 HAL 初始化失败，控制中心蓝牙不可用");
     }
 
+    /* 电源 HAL 只读取 PMIC 状态；PMIC 不可用不中止启动，但会禁用自动深睡。 */
+    if (power_hal_init() != ESP_OK) {
+        ESP_LOGW(TAG, "电源 HAL 初始化失败，自动深睡将不可用");
+    }
+
     ESP_LOGI(TAG, "全部 HAL 接口初始化完成。");
     return ESP_OK;
 }

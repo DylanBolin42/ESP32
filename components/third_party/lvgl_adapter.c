@@ -41,6 +41,7 @@ static uint64_t          s_flush_us_sum;  /**< 窗口内传输总耗时（微秒
 static uint64_t          s_flush_us_max;  /**< 窗口内单帧最大耗时（微秒） */
 static lv_display_t     *s_disp;    /**< LVGL 显示对象 */
 static lv_indev_t       *s_indev;   /**< LVGL 输入设备（触摸） */
+static bool              s_input_suppressed; /**< 唤醒那一次触摸是否已被吞掉 */
 
 /**
  * @brief LVGL 时基回调
@@ -98,8 +99,22 @@ static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
  * 返回哪些值：无
  */
 static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
+    (void)indev;
     touch_point_t p;
-    if (touch_hal_last(&p) == ESP_OK && p.pressed) {
+    const bool touched = (touch_hal_last(&p) == ESP_OK);
+    const bool pressed = touched && p.pressed;
+
+    if (s_input_suppressed) {
+        /* 这是点亮屏幕的那次触摸：只唤醒，不操作界面。
+           手指真正松开后解除屏蔽，下一次触摸才生效。 */
+        if (!pressed) {
+            s_input_suppressed = false;
+        }
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
+    if (pressed) {
         data->point.x = p.x;
         data->point.y = p.y;
         data->state = LV_INDEV_STATE_PRESSED;
@@ -205,4 +220,12 @@ void lvgl_adapter_tick(void) {
             }
         }
     }
+}
+
+void lvgl_adapter_suppress_input(bool suppress) {
+    s_input_suppressed = suppress;
+}
+
+void lvgl_adapter_request_full_refresh(void) {
+    s_full_dirty = true;
 }
