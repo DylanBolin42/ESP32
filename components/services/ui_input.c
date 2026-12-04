@@ -51,6 +51,11 @@ static int64_t s_down_us;       /**< 按下时刻（esp_timer 单调微秒） */
 static bool    s_long_fired;    /**< 本次按压已经发过长按事件 */
 static bool    s_read_error;    /**< 上一次触摸读取是否失败（用于只警告一次） */
 static volatile bool s_prompt_active; /**< 安全弹窗是否在屏幕上（由事件总线更新） */
+static volatile bool s_display_on = true; /**< 显示输出是否点亮（由电源事件维护） */
+static bool    s_suppress_touch; /**< 唤醒那一次触摸：吞掉事件直到手指松开 */
+
+/** 事件发送者标识（UI 手势输入） */
+#define UI_POWER_WAKE_SENDER_ID 0x7002u
 
 /**
  * @brief 跟踪安全弹窗的显示状态
@@ -72,6 +77,29 @@ static void on_security_prompt_event(const event_message_t *event_msg, void *use
     }
 }
 
+/**
+ * @brief 跟踪显示输出开/关状态
+ *
+ * @details
+ * 传入参数：
+ *   - event_msg: [in] 事件（POWER_SCREEN_ON 的载荷是 bool，true 表示吞掉唤醒输入）
+ *   - user_ctx: [in] 未使用
+ * 做哪些处理：熄屏时记下状态；点亮时若要求吞输入，则屏蔽到手指松开。
+ * 返回哪些值：无
+ */
+static void on_power_screen_event(const event_message_t *event_msg, void *user_ctx) {
+    (void)user_ctx;
+    if (event_msg->event_id == EVENT_POWER_SCREEN_OFF) {
+        s_display_on = false;
+        return;
+    }
+    s_display_on = true;
+    if (event_msg->data != NULL && event_msg->data_len >= sizeof(bool) &&
+        *(const bool *)event_msg->data) {
+        s_suppress_touch = true;
+    }
+}
+
 esp_err_t ui_input_init(void) {
     s_prompt_active = false;
     s_tracking = false;
@@ -81,8 +109,18 @@ esp_err_t ui_input_init(void) {
     if (err != ESP_OK) {
         return err;
     }
-    return event_bus_subscribe(EVENT_SECURITY_PROMPT_HIDDEN,
-                               on_security_prompt_event, NULL);
+    err = event_bus_subscribe(EVENT_SECURITY_PROMPT_HIDDEN,
+                              on_security_prompt_event, NULL);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = event_bus_subscribe(EVENT_POWER_SCREEN_OFF,
+                              on_power_screen_event, NULL);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return event_bus_subscribe(EVENT_POWER_SCREEN_ON,
+                               on_power_screen_event, NULL);
 }
 
 /**
@@ -98,7 +136,7 @@ esp_err_t ui_input_init(void) {
  * 返回哪些值：无
  */
 static void publish_touch(uint32_t event_id, int32_t x, int32_t y) {
-    if (s_prompt_active) {
+    if (s_prompt_active || s_suppress_touch) {
         return;
     }
     ui_touch_payload_t payload = {
@@ -123,6 +161,9 @@ static void publish_touch(uint32_t event_id, int32_t x, int32_t y) {
  * 返回哪些值：无
  */
 static void publish_gesture(uint32_t event_id, const char *name) {
+    if (s_suppress_touch) {
+        return;
+    }
     esp_err_t err = event_bus_publish(event_id, UI_INPUT_SENDER_ID, NULL, 0);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "发布 %s 手势事件失败: %s", name, esp_err_to_name(err));
@@ -226,6 +267,17 @@ void ui_input_poll(void) {
             s_start_y = p.y;
             s_down_us = esp_timer_get_time();
             s_long_fired = false;
+
+            if (!s_display_on) {
+                /* 熄屏期间的第一次触摸只负责点亮屏幕；请求发出后吞掉整次
+                   按压，直到手指松开，避免把唤醒动作当成点击/长按。 */
+                s_suppress_touch = true;
+                esp_err_t pub_err = event_bus_publish(EVENT_POWER_WAKE_REQUEST,
+                                                      UI_POWER_WAKE_SENDER_ID, NULL, 0);
+                if (pub_err != ESP_OK) {
+                    ESP_LOGW(TAG, "发布唤醒请求失败: %s", esp_err_to_name(pub_err));
+                }
+            }
             publish_touch(EVENT_UI_TOUCH_DOWN, p.x, p.y);
         } else if (p.x != s_last_x || p.y != s_last_y) {
             publish_touch(EVENT_UI_TOUCH_MOVE, p.x, p.y);
@@ -235,6 +287,13 @@ void ui_input_poll(void) {
         poll_long_press(p.x, p.y);
     } else if (s_tracking) {
         s_tracking = false;
+
+        if (s_suppress_touch) {
+            /* 唤醒触摸：手指已松开，解除屏蔽，这次按压不产生任何 UI 事件。 */
+            s_suppress_touch = false;
+            s_long_fired = false;
+            return;
+        }
 
         if (s_long_fired) {
             /* 长按已经处理过一次，松手不必再通知，也不识别手势：

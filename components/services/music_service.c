@@ -119,6 +119,35 @@ static int16_t           *s_pcm_mono;
 static music_status_t     s_status;
 static uint8_t            s_volume;
 static uint32_t           s_rng;
+
+/** 事件发送者标识（MusicService） */
+#define MUSIC_SENDER_ID 0x0007u
+
+/**
+ * @brief 更新播放状态并通知电源服务
+ *
+ * @details
+ * 传入参数：
+ *   - state: [in] 新播放状态
+ * 做哪些处理：状态真正变化时写入 s_status 并发布 EVENT_POWER_HOLD：
+ *            正在播放会阻止深睡（深睡会直接停掉音频），其它状态释放。
+ * 返回哪些值：无
+ */
+static void set_playback_state(music_playback_state_t state) {
+    if (s_status.state == state) {
+        return;
+    }
+    s_status.state = state;
+
+    power_hold_event_t payload;
+    payload.source = (uint8_t)POWER_HOLD_MUSIC;
+    payload.hold   = (state == MUSIC_STATE_PLAYING);
+    esp_err_t err = event_bus_publish(EVENT_POWER_HOLD, MUSIC_SENDER_ID,
+                                      &payload, sizeof(payload));
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "发布深睡暂缓事件失败: %s", esp_err_to_name(err));
+    }
+}
 /**
  * 闹钟触发的"立即停止播放"请求。
  *
@@ -1488,7 +1517,7 @@ static uint16_t pick_next_index(uint16_t current, bool forward)
 static void set_play_error(const char *message)
 {
     lock_state();
-    s_status.state = MUSIC_STATE_ERROR;
+    set_playback_state(MUSIC_STATE_ERROR);
     copy_text(s_status.error_msg, sizeof(s_status.error_msg), message);
     unlock_state();
     ESP_LOGE(TAG, "播放错误: %s", message);
@@ -1552,7 +1581,7 @@ static void play_stream(uint16_t start_index)
         if (s_alarm_stop_requested) {
             s_alarm_stop_requested = false;
             lock_state();
-            s_status.state = MUSIC_STATE_STOPPED;
+            set_playback_state(MUSIC_STATE_STOPPED);
             s_status.error_msg[0] = '\0';
             unlock_state();
             goto cleanup;
@@ -1569,7 +1598,7 @@ static void play_stream(uint16_t start_index)
             goto cleanup;
         }
         if (s_view_count == 0) {
-            s_status.state = MUSIC_STATE_STOPPED;
+            set_playback_state(MUSIC_STATE_STOPPED);
             unlock_state();
             goto cleanup;
         }
@@ -1626,7 +1655,7 @@ static void play_stream(uint16_t start_index)
                    投递的 STOP 没有这一步，因此在这里统一落状态，保证界面
                    看到的是 STOPPED 而不是残留的 PLAYING。 */
                 lock_state();
-                s_status.state = MUSIC_STATE_STOPPED;
+                set_playback_state(MUSIC_STATE_STOPPED);
                 s_status.error_msg[0] = '\0';
                 unlock_state();
                 goto cleanup;
@@ -1884,7 +1913,7 @@ esp_err_t music_service_init(void)
     s_scan_error[0] = '\0';
     s_alarm_stop_requested = false;
     memset(&s_status, 0, sizeof(s_status));
-    s_status.state = MUSIC_STATE_STOPPED;
+    set_playback_state(MUSIC_STATE_STOPPED);
     s_status.mode = MUSIC_MODE_SEQUENTIAL;
     s_rng = (uint32_t)(esp_timer_get_time() & 0xFFFFFFFFu) ^ 0x9E3779B9u;
 
@@ -2178,7 +2207,7 @@ esp_err_t music_service_play(uint16_t view_index)
 
     lock_state();
     music_status_t previous = s_status;
-    s_status.state = MUSIC_STATE_PLAYING;
+    set_playback_state(MUSIC_STATE_PLAYING);
     s_status.view_index = view_index;
     s_status.view_count = s_view_count;
     s_status.track = track;
@@ -2216,7 +2245,7 @@ esp_err_t music_service_pause(void)
         unlock_state();
         return ESP_ERR_INVALID_STATE;
     }
-    s_status.state = MUSIC_STATE_PAUSED;
+    set_playback_state(MUSIC_STATE_PAUSED);
     unlock_state();
     return ESP_OK;
 }
@@ -2235,7 +2264,7 @@ esp_err_t music_service_resume(void)
         unlock_state();
         return ESP_ERR_INVALID_STATE;
     }
-    s_status.state = MUSIC_STATE_PLAYING;
+    set_playback_state(MUSIC_STATE_PLAYING);
     unlock_state();
     return ESP_OK;
 }
@@ -2291,7 +2320,7 @@ static esp_err_t switch_track(bool forward)
 
     lock_state();
     music_status_t previous = s_status;
-    s_status.state = MUSIC_STATE_PLAYING;
+    set_playback_state(MUSIC_STATE_PLAYING);
     s_status.view_index = target;
     s_status.track = track;
     s_status.position_ms = 0;
@@ -2328,7 +2357,7 @@ esp_err_t music_service_stop(void)
         return ESP_ERR_INVALID_STATE;
     }
     lock_state();
-    s_status.state = MUSIC_STATE_STOPPED;
+    set_playback_state(MUSIC_STATE_STOPPED);
     s_status.error_msg[0] = '\0';
     unlock_state();
 

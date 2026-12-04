@@ -112,13 +112,16 @@ extern "C" void app_main(void) {
 
     ESP_LOGI(TAG, "========== 系统启动完成，进入主循环 ==========");
 
-    // 主循环：驱动 UIService 图形渲染与 App 调度
+    // 主循环：电源状态机 → UIService 图形渲染 → App 调度
     while (1) {
         if (s_wdt_registered) {
             esp_task_wdt_reset();                               // 喂狗（见上方注册处的说明）
         }
-        ui_service_update();                                    // 驱动 LVGL 渲染
-        AppFramework::AppManager::getInstance().update();       // 前台 App 状态更新与绘制
+        power_service_update();                                 // 空闲熄屏 / 拔线深睡
+        ui_service_update();                                    // 驱动 LVGL 渲染（熄屏时内部跳过）
+        if (power_service_screen_is_on()) {
+            AppFramework::AppManager::getInstance().update();   // 屏幕亮着才更新前台 App
+        }
         vTaskDelay(pdMS_TO_TICKS(10));                          // ~100 Hz 调度帧率
     }
 }

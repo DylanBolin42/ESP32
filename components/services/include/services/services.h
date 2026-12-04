@@ -24,6 +24,7 @@
 #include "services/ui_input.h"
 #include "services/OTAService.h"
 #include "services/UIService.h"
+#include "services/PowerService.h"
 #include "services/AIService.h"
 #include "services/LinuxMonitorService.h"
 

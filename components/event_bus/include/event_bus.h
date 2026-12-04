@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -47,6 +48,14 @@ extern "C" {
 #define EVENT_TIMER_STATE_CHANGED       0x0073  /**< 倒计时/秒表/闹钟状态变化（载荷 timer_state_event_t） */
 #define EVENT_SECURITY_PROMPT_SHOWN     0x0100  /**< 安全确认弹窗已真正显示（无载荷） */
 #define EVENT_SECURITY_PROMPT_HIDDEN    0x0101  /**< 安全确认弹窗已关闭（无载荷） */
+/* 0x005x：电源与 UI 活动状态。PowerService 订阅它们来判定熄屏/深睡时机。
+   0x004x 已被触摸手势占用，电源事件另起一段，避免与既有日志编号错位。 */
+#define EVENT_UI_IDLE                   0x0050  /**< UI 回到空闲屏（可开始熄屏计时） */
+#define EVENT_UI_ACTIVITY               0x0051  /**< UI 离开空闲屏或有新请求（禁止熄屏） */
+#define EVENT_POWER_SCREEN_OFF          0x0052  /**< PowerService 已关闭显示输出，渲染应暂停 */
+#define EVENT_POWER_SCREEN_ON           0x0053  /**< PowerService 已点亮显示；载荷 bool 表示是否吞掉本次唤醒输入 */
+#define EVENT_POWER_WAKE_REQUEST        0x0054  /**< 熄屏期间检测到触摸/按键，请求点亮屏幕（无载荷） */
+#define EVENT_POWER_HOLD                0x0055  /**< 某功能要求暂缓深睡；载荷 power_hold_event_t */
 #define EVENT_NOTIFICATION_POSTED       0x0200  /**< 全局系统通知发布事件 */
 #define EVENT_NETWORK_CONNECTED         0x0300  /**< 网络 (WiFi/BLE) 连接建立事件 */
 
@@ -59,6 +68,20 @@ typedef struct {
     const void *data;       /**< 事件负载数据指针 */
     size_t data_len;        /**< 数据长度 (字节) */
 } event_message_t;
+
+/** EVENT_POWER_HOLD 的暂缓来源。 */
+typedef enum {
+    POWER_HOLD_TIMER_ALARM = 0, /**< 至少一个闹钟处于启用状态 */
+    POWER_HOLD_TIMER_COUNTDOWN, /**< 倒计时运行或暂停（随时可能继续） */
+    POWER_HOLD_TIMER_STOPWATCH, /**< 秒表运行或暂停 */
+    POWER_HOLD_MUSIC,           /**< 音乐正在播放 */
+} power_hold_source_t;
+
+/** EVENT_POWER_HOLD 的载荷：source 取 power_hold_source_t，hold=true 表示请求暂缓深睡。 */
+typedef struct {
+    uint8_t source;  /**< power_hold_source_t */
+    bool    hold;    /**< true=暂缓深睡；false=释放 */
+} power_hold_event_t;
 
 /**
  * @brief 事件回调函数指针类型

@@ -7,6 +7,7 @@
 #define DISPLAY_HAL_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include "esp_err.h"
 #include "amoled_panel.h"  /* display_area_t 定义在驱动层，HAL 向下依赖驱动 */
@@ -67,6 +68,21 @@ esp_err_t display_hal_fill(uint16_t color);
  *   - ESP_ERR_INVALID_ARG: 亮度值超出 0-100
  */
 esp_err_t display_hal_set_brightness(uint8_t level);
+
+/**
+ * @brief 打开或关闭 AMOLED 显示输出
+ *
+ * @details
+ * 传入参数：
+ *   - on: [in] true 唤醒面板，false 让面板进入睡眠
+ * 做哪些处理：转发到 amoled_panel_set_power()。熄屏只关面板，
+ *            不切 PMIC 电源轨——触摸与扩展器仍需 VCC3V3 供电。
+ * 返回哪些值：
+ *   - ESP_OK: 命令发送成功
+ *   - ESP_ERR_INVALID_STATE: 面板尚未初始化
+ *   - 其它: 面板驱动返回的错误码
+ */
+esp_err_t display_hal_set_power(bool on);
 
 #ifdef __cplusplus
 }

@@ -30,3 +30,26 @@ menu "CTAP2 传输选择"
     endchoice
 
 endmenu
+
+menu "电源管理"
+
+    config POWER_SCREEN_OFF_TIMEOUT_S
+        int "空闲熄屏超时（秒）"
+        range 5 300
+        default 30
+        help
+            空闲屏无操作超过该时长后关闭 AMOLED 显示输出（亮度归 0 +
+            display off + sleep in）。安全提示屏与结果屏期间不计时。
+            插着 USB 时只熄屏，不进入深睡。
+
+    config POWER_DEEP_SLEEP_DELAY_S
+        int "熄屏后进入深睡的延迟（秒）"
+        range 60 3600
+        default 300
+        help
+            屏幕熄灭、未接 USB、且超过该时长仍无触摸/按键时，进入深睡。
+            唤醒源只有触摸 INT（GPIO21）与 BOOT 键（GPIO0）；AXP2101 的
+            IRQ 未接入 GPIO，因此插回 USB 本身不会唤醒深睡。
+            PMIC 读不到状态时自动深睡会被禁用。
+
+endmenu

@@ -71,6 +71,20 @@ i2c_master_bus_handle_t board_i2c_bus(void);
 esp_err_t board_sleep(board_sleep_mode_t mode);
 
 /**
+ * @brief 读取 RTC 内存中的深睡唤醒累计次数
+ *
+ * @details
+ * 传入参数：无
+ * 做哪些处理：返回 board_log_wakeup() 在每次 ext1 唤醒时递增的计数。
+ *            该计数位于 RTC 内存，深睡不丢；整机断电或芯片硬复位（含
+ *            USB-Serial-JTAG 的 chip reset）会清零。
+ * 返回哪些值：
+ *   - 0: 本次上电以来尚未发生过深睡唤醒
+ *   - >0: 深睡唤醒次数
+ */
+uint32_t board_deep_wake_count(void);
+
+/**
  * @brief 触发板级系统软重启
  * 
  * @details

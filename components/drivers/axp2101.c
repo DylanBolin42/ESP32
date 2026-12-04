@@ -114,6 +114,24 @@ esp_err_t axp2101_init(void) {
     return ESP_OK;
 }
 
+bool axp2101_is_ready(void) {
+    return s_ready;
+}
+
+esp_err_t axp2101_is_battery_present(bool *out_present) {
+    if (out_present == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_ready) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint8_t status1 = 0;
+    ESP_RETURN_ON_ERROR(axp2101_read_reg(AXP2101_REG_STATUS1, &status1),
+                        TAG, "读取电池在位状态失败");
+    *out_present = (status1 & AXP2101_STATUS1_BAT_PRESENT) != 0;
+    return ESP_OK;
+}
+
 esp_err_t axp2101_set_power_rail(uint8_t channel, uint16_t voltage_mv, bool enable) {
     /* 见文件头：本板电源轨由硬件/TCA9554 决定，这里刻意不写寄存器。 */
     ESP_LOGD(TAG, "电源轨 %u 请求 %umV（%s）——本板不通过 PMIC 配置，忽略",

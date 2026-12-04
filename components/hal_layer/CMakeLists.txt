@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "hal.c" "display_hal.c" "audio_hal.c" "button_hal.c" "rtc_hal.c" "battery_hal.c" "touch_hal.c" "usb_hal.c"
+    SRCS "hal.c" "display_hal.c" "audio_hal.c" "button_hal.c" "rtc_hal.c" "battery_hal.c" "power_hal.c" "touch_hal.c" "usb_hal.c"
          "imu_hal.c" "storage_hal.c" "ble_hal.c"
     INCLUDE_DIRS "include"
     # esp_hw_support：读芯片 MAC 作为 USB 序列号
