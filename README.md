@@ -54,6 +54,10 @@
 | `EVENT_KEY_PRESSED` | `0x0010` | 物理按键 (BOOT / Power) 按下 | 无载荷。**保留定义，当前无发布者**：真实按键由 `main/ctap2_glue.c` 直接轮询 `button_hal_is_pressed()`，不走事件总线 |
 | `EVENT_BATTERY_UPDATE` | `0x0020` | PMIC 电池电量/状态更新 | `uint8_t percent` (`BatteryService`) |
 | `EVENT_RTC_TICK` | `0x0030` | RTC 硬件时间每秒/每分 Tick | `rtc_time_t` (`RTCService`) |
+| `EVENT_UI_IDLE` | `0x0040` | UI 回到空闲屏，可开始熄屏计时 | 无载荷 (`ui_prompt.c`) |
+| `EVENT_UI_ACTIVITY` | `0x0041` | UI 进入提示/结果屏或有新请求，禁止熄屏 | 无载荷 (`ui_prompt.c`) |
+| `EVENT_POWER_SCREEN_OFF` | `0x0042` | 显示输出已关闭，渲染应暂停 | 无载荷 (`PowerService`) |
+| `EVENT_POWER_SCREEN_ON` | `0x0043` | 显示输出已点亮 | `bool`：是否吞掉本次唤醒输入 (`PowerService`) |
 | `EVENT_NOTIFICATION_POSTED`| `0x0200` | 全局系统通知发布 | `notification_payload_t` (`NotificationService`) |
 | `EVENT_NETWORK_CONNECTED` | `0x0300` | 网络连接建立 | 无载荷 (`NetworkService`) |
 
@@ -202,3 +206,33 @@ LVGL **9.6** 由 IDF 组件管理器引入（`components/services/idf_component.
 > `fidocreds` 是后加的，**没有移动上面任何一块的偏移**——`nvs` 必须留在 `0x9000`，
 > 否则已刷过的设备会丢掉原有的 NVS 内容。擦除该分区等于**永久删除全部 passkey**；
 > 无状态凭据不受影响（它们不在设备上）。
+
+---
+
+## 8. 电源管理：自动熄屏与深睡
+
+策略由 `components/services/PowerService.c` 统一决策，HAL 接缝在
+`components/hal_layer/power_hal.c`，真正的深睡入口是
+`components/board/board.c::board_sleep()`。
+
+- **空闲熄屏**：只在空闲 Ready 屏计时，默认 30 秒（`CONFIG_POWER_SCREEN_OFF_TIMEOUT_S`）。
+  到点后面板亮度归 0，发 `0x28`（display off）与 `0x10`（sleep in），
+  LVGL 与整屏 QSPI 传输暂停。安全提示屏与结果屏期间永不熄屏。
+- **深睡**：插着 USB 时只熄屏。拔线后，熄屏满 5 分钟
+  （`CONFIG_POWER_DEEP_SLEEP_DELAY_S`）且 PMIC 确认 VBUS 不在，才进入深睡。
+- **唤醒源**：触摸 INT（GPIO21）与 BOOT 键（GPIO0），
+  `esp_sleep_enable_ext1_wakeup(..., ESP_EXT1_WAKEUP_ANY_LOW)`。
+  AXP2101 的 IRQ 未接入 GPIO，因此**插回 USB 不会唤醒深睡**。
+- **唤醒输入**：点亮屏幕的那一次触摸/按键只用于唤醒，不传给 LVGL；
+  主机发来的 CTAP2 提示请求会点亮屏幕，但不吞触摸。
+- **可观测性**：`board_init()` 会打印 RTC 内存里的深睡唤醒计数，以及本次是
+  GPIO21（触摸）还是 GPIO0（BOOT）唤醒。未接电流表时，这是验证深睡是否发生的依据。
+
+硬约束：
+
+- `DCDC1` 输出 `VCC3V3`，同时供给 ESP32、TCA9554、触摸与显示模块。
+  代码层硬禁止关闭该轨；关掉等于整板断电，而本板没有 RESET 键。
+- PMIC 芯片 ID（`0x03` 应为 `0x4A`）或状态读取失败时降级：
+  熄屏照常工作，**自动深睡禁用**，绝不在未知电源状态下睡过去。
+- 熄屏与深睡都不切 `DCDC1`，否则触摸控制器断电，深睡就没有唤醒源了。
+- 未启用 `CONFIG_PM_ENABLE` / DFS。AMOLED 是主要耗电项，CPU 调频留作后续独立评估。

@@ -55,8 +55,11 @@ App Layer → Service Layer → HAL Layer → Driver Layer → Board (BSP)
 ```
 board_init() → event_bus_init() → hal_init_all() → services_init_all()
   → apps_register_all() → publish EVENT_SYS_BOOT_COMPLETE → ~100 Hz loop:
-      ui_service_update(); AppManager::getInstance().update();
+      power_service_update(); ui_service_update(); AppManager::update();
 ```
+
+`power_service_update()` 必须排在 `ui_service_update()` 之前：它可能在主任务里
+关闭/点亮面板或进入深睡。屏幕熄灭时 `ui_service_update()` 与 App 更新都跳过。
 
 `hal_init_all()` (`components/hal_layer/hal.c`) and `services_init_all()` (`components/services/services.cpp`) are explicit ordered lists of `*_init()` calls.
 
@@ -103,6 +106,42 @@ Replacing a stub with a real implementation means updating this list in the same
 `components/event_bus/event_bus.cpp` — `event_bus_publish` dispatches **synchronously on the caller's task**, and it deliberately releases the mutex before invoking callbacks, so a callback may publish or subscribe (`event_bus_subscribe` de-duplicates identical event/callback/ctx triples).
 
 Because dispatch is synchronous, the `data` pointer is only valid for the duration of the `publish` call — pass a pointer to a stack-local payload struct (as `services.cpp` does), never a pointer to a temporary that goes out of scope.
+
+## Power management (screen off / deep sleep)
+
+`components/services/PowerService.c` owns the policy; `components/hal_layer/power_hal.c`
+is the HAL seam; `components/board/board.c::board_sleep()` performs the actual
+`esp_deep_sleep_start()`.
+
+Behavior:
+
+- Idle screen only: after `CONFIG_POWER_SCREEN_OFF_TIMEOUT_S` (default 30 s) with no
+  touch / BOOT / CTAP2 prompt / VBUS change, the AMOLED gets brightness 0,
+  `0x28` (display off), then `0x10` (sleep in), and LVGL/QSPI rendering stops.
+  Security prompts and result screens never time out.
+- USB plugged: screen off only. Unplugged: after another
+  `CONFIG_POWER_DEEP_SLEEP_DELAY_S` (default 300 s) **and** a confirmed VBUS-absent
+  reading, enter deep sleep.
+- Wake sources are touch INT (GPIO21) and BOOT (GPIO0), configured as
+  `esp_sleep_enable_ext1_wakeup(..., ESP_EXT1_WAKEUP_ANY_LOW)`. The AXP2101 IRQ is
+  not wired, so plugging USB does **not** wake the device.
+- The wake touch/BOOT press only lights the screen; it is not forwarded to LVGL.
+  A host CTAP2 prompt request wakes the screen without swallowing input.
+- `board_init()` logs the RTC-memory deep-sleep wake count and whether GPIO21 or
+  GPIO0 caused the wake.
+
+Hard constraints:
+
+- `DCDC1` is `VCC3V3` and feeds the ESP32, TCA9554, touch and display module.
+  `axp2101_set_power_rail()` refuses to disable it; cutting it is a full-board
+  power loss with no reset button.
+- If the AXP2101 chip ID (`0x03` == `0x4A`) or any status read fails, PMIC use is
+  degraded: screen-off still works, automatic deep sleep is disabled. Never deep
+  sleep on an unknown power state.
+- Deep sleep must keep DCDC1 enabled, otherwise the touch controller (and thus the
+  wake source) loses power. Panel sleep-in is the only thing turned off.
+- `CONFIG_PM_ENABLE` / DFS is deliberately off. Display is the dominant load;
+  CPU frequency scaling is a separate, higher-risk change.
 
 ## UI / LVGL isolation
 

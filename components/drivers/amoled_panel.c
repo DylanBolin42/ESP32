@@ -59,6 +59,7 @@ static const co5300_lcd_init_cmd_t s_lcd_init_cmds[] = {
 static esp_lcd_panel_handle_t    s_panel;   /**< 面板句柄，未初始化为 NULL */
 static esp_lcd_panel_io_handle_t s_io;      /**< 面板 IO 句柄，未初始化为 NULL */
 static bool                      s_ready;   /**< 初始化是否已完成 */
+static uint8_t                   s_brightness = 80; /**< 熄屏前的亮度，唤醒时恢复 */
 
 /**
  * @brief 探测面板版本（原始版 / V2）
@@ -260,6 +261,33 @@ esp_err_t amoled_panel_set_brightness(uint8_t brightness) {
         ESP_LOGE(TAG, "亮度设置失败: %s", esp_err_to_name(err));
         return err;
     }
+    /* 熄屏时会写 0，但恢复亮度需要记住最后一次非零值。 */
+    if (brightness > 0) {
+        s_brightness = brightness;
+    }
     ESP_LOGD(TAG, "亮度已设为 %u%%（0x%02X）", brightness, level);
     return ESP_OK;
+}
+
+esp_err_t amoled_panel_set_power(bool on) {
+    if (!s_ready) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (on) {
+        /* esp_lcd_panel_disp_sleep(false) 内部发 0x11 并等待面板电源稳定
+           （CO5300_SLEEP_SETTLE_TIME_MS），再恢复亮度。 */
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_sleep(s_panel, false),
+                            TAG, "面板 sleep out 失败");
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(s_panel, true),
+                            TAG, "点亮面板失败");
+        return amoled_panel_set_brightness(s_brightness);
+    }
+
+    /* 关屏不动 DCDC1：触摸控制器与 TCA9554 还要靠 VCC3V3 工作，
+       否则深睡时触摸唤醒源会一起断电。 */
+    (void)amoled_panel_set_brightness(0);
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(s_panel, false),
+                        TAG, "关闭面板显示失败");
+    return esp_lcd_panel_disp_sleep(s_panel, true);
 }

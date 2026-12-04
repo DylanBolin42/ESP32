@@ -22,6 +22,11 @@ extern "C" {
 #define EVENT_KEY_PRESSED               0x0010  /**< 物理按键 (BOOT / Power) 按下事件 */
 #define EVENT_BATTERY_UPDATE            0x0020  /**< PMIC 电池电量或充电状态变更事件 */
 #define EVENT_RTC_TICK                  0x0030  /**< RTC 硬件秒/分 Tick 更新事件 */
+/* 0x004x：电源与 UI 活动状态。PowerService 订阅它们来判定熄屏/深睡时机。 */
+#define EVENT_UI_IDLE                   0x0040  /**< UI 回到空闲屏（可开始熄屏计时） */
+#define EVENT_UI_ACTIVITY               0x0041  /**< UI 进入提示/结果屏或有新请求（禁止熄屏） */
+#define EVENT_POWER_SCREEN_OFF          0x0042  /**< PowerService 已关闭显示输出，渲染应暂停 */
+#define EVENT_POWER_SCREEN_ON           0x0043  /**< PowerService 已点亮显示；载荷 bool 表示是否吞掉本次唤醒输入 */
 #define EVENT_NOTIFICATION_POSTED       0x0200  /**< 全局系统通知发布事件 */
 #define EVENT_NETWORK_CONNECTED         0x0300  /**< 网络 (WiFi/BLE) 连接建立事件 */
 

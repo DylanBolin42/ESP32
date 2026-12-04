@@ -117,6 +117,20 @@ static ctap2_up_result_t glue_user_presence(const ctap2_up_request_t *req) {
     ctap2_up_result_t result = CTAP2_UP_TIMEOUT;
     uint32_t waited = 0;
 
+    /* 提示出现时 BOOT 若已经被按住，先等它松开。
+       最常见的情况是用户刚用 BOOT 把熄屏/深睡的设备唤醒；若直接进入下面的
+       “等待按下”逻辑，这次唤醒键会被当成对本次请求的确认——用户还没看到
+       提示，凭据就已经签了。只有提示出现后新按下的键才算数。 */
+    while (button_hal_is_pressed(BUTTON_BOOT) && waited < timeout_ms) {
+        if (ctaphid_cancel_requested()) {
+            ESP_LOGI(TAG, "主机已撤销本次请求");
+            result = CTAP2_UP_CANCELLED;
+            goto done;
+        }
+        vTaskDelay(pdMS_TO_TICKS(UP_POLL_MS));
+        waited += UP_POLL_MS;
+    }
+
     /* 阶段一：等待按下。同时盯三件事：界面写入的决定、主机撤销、按键。 */
     while (waited < timeout_ms) {
         const ui_security_decision_t d = ui_service_security_prompt_take_decision();

@@ -37,6 +37,7 @@ static uint8_t          *s_fb_full; /**< PSRAM 整屏合成缓冲（每次整屏
 static volatile bool     s_full_dirty; /**< 整屏合成缓冲是否有未发送的更新 */
 static lv_display_t     *s_disp;    /**< LVGL 显示对象 */
 static lv_indev_t       *s_indev;   /**< LVGL 输入设备（触摸） */
+static bool              s_input_suppressed; /**< 唤醒那一次触摸是否已被吞掉 */
 
 /**
  * @brief LVGL 时基回调
@@ -92,8 +93,21 @@ static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
  * 返回哪些值：无
  */
 static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
+    (void)indev;
     touch_point_t p;
-    if (touch_hal_read(&p) == ESP_OK && p.pressed) {
+    const bool pressed = (touch_hal_read(&p) == ESP_OK && p.pressed);
+
+    if (s_input_suppressed) {
+        /* 这是点亮屏幕的那次触摸：只唤醒，不操作界面。
+           手指真正松开后解除屏蔽，下一次触摸才生效。 */
+        if (!pressed) {
+            s_input_suppressed = false;
+        }
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
+    if (pressed) {
         data->point.x = p.x;
         data->point.y = p.y;
         data->state = LV_INDEV_STATE_PRESSED;
@@ -169,5 +183,14 @@ void lvgl_adapter_tick(void) {
         esp_err_t err = display_hal_flush(&full, (const uint16_t *)s_fb_full);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "整屏传输失败: %s", esp_err_to_name(err));
-        }    }
+        }
+    }
+}
+
+void lvgl_adapter_suppress_input(bool suppress) {
+    s_input_suppressed = suppress;
+}
+
+void lvgl_adapter_request_full_refresh(void) {
+    s_full_dirty = true;
 }

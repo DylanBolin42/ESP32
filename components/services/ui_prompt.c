@@ -16,6 +16,7 @@
 #include "services/UIService.h"
 #include "services/ui_prompt.h"
 #include "board_config.h"
+#include "event_bus.h"
 #include "esp_log.h"
 #include "lvgl.h"
 
@@ -80,6 +81,35 @@ static lv_obj_t              *s_result_screen;
 static lv_obj_t              *s_result_bar;
 static uint32_t               s_result_deadline_ms;
 static uint32_t               s_result_color;
+
+/** 当前界面模式：只有空闲屏允许 PowerService 开始熄屏计时。 */
+typedef enum {
+    UI_MODE_IDLE = 0,
+    UI_MODE_ACTIVE,
+} ui_mode_t;
+
+static volatile ui_mode_t s_last_mode = UI_MODE_IDLE;
+
+/**
+ * @brief 把空闲/活动状态变化广播给 PowerService
+ *
+ * @details
+ * 传入参数：无
+ * 做哪些处理：根据当前是否存在提示屏或结果屏推导模式；只在变化时发布，
+ *            避免每帧刷事件总线。
+ * 返回哪些值：无
+ */
+static void publish_ui_mode(void) {
+    const ui_mode_t mode = (s_prompt_screen != NULL || s_result_screen != NULL)
+                               ? UI_MODE_ACTIVE
+                               : UI_MODE_IDLE;
+    if (mode == s_last_mode) {
+        return;
+    }
+    s_last_mode = mode;
+    event_bus_publish(mode == UI_MODE_IDLE ? EVENT_UI_IDLE : EVENT_UI_ACTIVITY,
+                      0x7002u, NULL, 0);
+}
 
 /**
  * @brief 往路径里追加一条直线段
@@ -538,12 +568,18 @@ void ui_prompt_update(void) {
     p = s_pending;
     portEXIT_CRITICAL(&s_lock);
 
-    if (dismiss && s_prompt_screen != NULL) {
-        lv_screen_load(s_base_screen);
-        lv_obj_delete(s_prompt_screen);
-        s_prompt_screen = NULL;
-        s_ring_layer = NULL;
-        ESP_LOGI(TAG, "弹窗已关闭");
+    if (dismiss) {
+        /* 关闭优先于尚未创建的显示请求：屏幕被主机请求唤醒之前，
+           请求可能已经被撤销。此时 show 和 dismiss 会在同一帧里到达，
+           若仍按 show 创建弹窗，这个弹窗就再也没人关闭了。 */
+        show = false;
+        if (s_prompt_screen != NULL) {
+            lv_screen_load(s_base_screen);
+            lv_obj_delete(s_prompt_screen);
+            s_prompt_screen = NULL;
+            s_ring_layer = NULL;
+            ESP_LOGI(TAG, "弹窗已关闭");
+        }
     }
 
     if (show) {
@@ -580,6 +616,8 @@ void ui_prompt_update(void) {
     if (s_result_screen != NULL) {
         result_update();
     }
+
+    publish_ui_mode();
 }
 
 esp_err_t ui_service_security_prompt_show(const ui_security_prompt_t *p) {
@@ -591,6 +629,12 @@ esp_err_t ui_service_security_prompt_show(const ui_security_prompt_t *p) {
     s_show_requested = true;
     s_dismiss_requested = false;
     portEXIT_CRITICAL(&s_lock);
+
+    /* 立即通知 PowerService：即使屏幕已熄，也要先点亮再显示提示。
+       同时把“已发布的活动状态”记为 ACTIVE——即使请求随后被取消、
+       弹窗从未真正创建，下一帧也能补发 IDLE，不会让熄屏计时永久停摆。 */
+    s_last_mode = UI_MODE_ACTIVE;
+    event_bus_publish(EVENT_UI_ACTIVITY, 0x7002u, NULL, 0);
     return ESP_OK;
 }
 
@@ -606,6 +650,10 @@ esp_err_t ui_service_show_security_result(ui_result_t result) {
     s_result_kind = result;
     s_result_requested = true;
     portEXIT_CRITICAL(&s_lock);
+
+    /* 结果屏同样属于“活动”，不能让熄屏计时在它显示期间继续走。 */
+    s_last_mode = UI_MODE_ACTIVE;
+    event_bus_publish(EVENT_UI_ACTIVITY, 0x7002u, NULL, 0);
     return ESP_OK;
 }
 

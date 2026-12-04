@@ -17,6 +17,9 @@
 
 static const char *TAG = "SERVICES";
 
+/** 显示输出是否点亮。PowerService 通过 EVENT_POWER_SCREEN_ON/OFF 维护它。 */
+static bool s_display_on = true;
+
 /* ========================================================================= */
 /*                          内部状态变量                                     */
 /* ========================================================================= */
@@ -31,6 +34,29 @@ static void ui_on_notification_event(const event_message_t *event_msg, void *use
     const notification_payload_t *notif = (const notification_payload_t *)event_msg->data;
     ESP_LOGI(TAG, "[UIService] 收到通知事件 → Toast: [%s] %s", notif->title, notif->body);
     ui_service_show_toast(notif->title, notif->body, 3000, UI_TOAST_POS_TOP);
+}
+
+/** PowerService 关闭显示后，主循环不再驱动 LVGL 与 QSPI 传输。 */
+static void ui_on_screen_off(const event_message_t *event_msg, void *user_ctx) {
+    (void)event_msg;
+    (void)user_ctx;
+    s_display_on = false;
+}
+
+/**
+ * PowerService 点亮显示后恢复渲染。
+ * 载荷为 true 时表示这次唤醒来自触摸/按键，第一次输入必须吞掉。
+ */
+static void ui_on_screen_on(const event_message_t *event_msg, void *user_ctx) {
+    (void)user_ctx;
+    bool swallow = true;
+    if (event_msg->data != NULL && event_msg->data_len >= sizeof(bool)) {
+        swallow = *(const bool *)event_msg->data;
+    }
+    s_display_on = true;
+    lvgl_adapter_suppress_input(swallow);
+    /* 面板 sleep-in 后显存可能已丢，唤醒时把最后一帧重新推一次。 */
+    lvgl_adapter_request_full_refresh();
 }
 
 /* ---- 对外接口实现 ---- */
@@ -52,11 +78,18 @@ esp_err_t ui_service_init(void) {
     // 通过 EventBus 订阅全局通知发布事件
     event_bus_subscribe(EVENT_NOTIFICATION_POSTED, ui_on_notification_event, NULL);
 
+    // 电源服务控制显示开关：熄屏后停止 LVGL 与刷屏，唤醒后恢复。
+    event_bus_subscribe(EVENT_POWER_SCREEN_OFF, ui_on_screen_off, NULL);
+    event_bus_subscribe(EVENT_POWER_SCREEN_ON, ui_on_screen_on, NULL);
+
     ESP_LOGI(TAG, "[UIService] LVGL 界面框架就绪，事件订阅已注册");
     return ESP_OK;
 }
 
 esp_err_t ui_service_update(void) {
+    if (!s_display_on) {
+        return ESP_OK;
+    }
     lvgl_adapter_tick();
     ui_prompt_update();
     return ESP_OK;
@@ -116,10 +149,15 @@ esp_err_t battery_service_init(void) {
 }
 
 esp_err_t battery_service_get_info(uint8_t *percent, bool *is_charging) {
+    if (percent == NULL || is_charging == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
     bool usb_plugged = false;
-    battery_hal_get_percentage(percent);
-    battery_hal_get_status(is_charging, &usb_plugged);
-    return ESP_OK;
+    esp_err_t err = battery_hal_get_status(is_charging, &usb_plugged);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return battery_hal_get_percentage(percent);
 }
 
 /* ========================================================================= */
@@ -143,6 +181,8 @@ esp_err_t services_init_all(void) {
     ESP_LOGI(TAG, "========== 正在初始化全部系统服务 ==========");
 
     if (ui_service_init()          != ESP_OK) { ESP_LOGE(TAG, "UIService 初始化失败");       return ESP_FAIL; }
+    /* 必须排在 UIService 之后：它要订阅 UIService 的空闲/活动事件。 */
+    if (power_service_init()       != ESP_OK) { ESP_LOGW(TAG, "PowerService 初始化失败：熄屏/深睡不可用"); }
     if (notification_service_init() != ESP_OK) { ESP_LOGE(TAG, "NotificationService 初始化失败");  return ESP_FAIL; }
     if (battery_service_init()     != ESP_OK) { ESP_LOGE(TAG, "BatteryService 初始化失败");  return ESP_FAIL; }
     if (rtc_service_init()         != ESP_OK) { ESP_LOGE(TAG, "RTCService 初始化失败");      return ESP_FAIL; }

@@ -13,6 +13,7 @@
 #include "hal_layer/button_hal.h"
 #include "hal_layer/rtc_hal.h"
 #include "hal_layer/battery_hal.h"
+#include "hal_layer/power_hal.h"
 #include "hal_layer/touch_hal.h"
 #include "hal_layer/imu_hal.h"
 #include "hal_layer/storage_hal.h"
